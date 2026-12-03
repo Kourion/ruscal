@@ -18,7 +18,7 @@ pub struct Args {
     /// Project root (defaults to the current directory).
     pub root: Option<PathBuf>,
 
-    /// compile_commands.json to use (default: <root>/compile_commands.json or <root>/build/compile_commands.json).
+    /// compile_commands.json to use (default: the one in <root>, in <root>/build, or in another build directory at the root such as build_sa).
     #[arg(long, value_name = "FILE")]
     pub compile_commands: Option<PathBuf>,
 

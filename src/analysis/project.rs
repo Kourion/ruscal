@@ -70,12 +70,7 @@ pub fn discover(
         .map_err(|e| format!("cannot open project root {}: {e}", root.display()))?;
     let database = match database {
         Some(path) => Some(path.to_path_buf()),
-        None => [
-            root.join("compile_commands.json"),
-            root.join("build/compile_commands.json"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file()),
+        None => find_database(&root),
     };
     let mut database_ignored = None;
     let units = match &database {
@@ -213,7 +208,9 @@ fn walk_files(dir: &Path, exclude: &[String], visit: &mut dyn FnMut(&Path)) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                if !is_skipped_dir(&entry.file_name().to_string_lossy(), exclude) {
+                if !is_skipped_dir(&entry.file_name().to_string_lossy(), exclude)
+                    && !is_build_dir(&path)
+                {
                     stack.push(path);
                 }
             } else {
@@ -221,6 +218,64 @@ fn walk_files(dir: &Path, exclude: &[String], visit: &mut dyn FnMut(&Path)) {
             }
         }
     }
+}
+
+/// `compile_commands.json` in the root, in `build/`, or else in another build
+/// directory at the root (`build-debug`, `cmake-build-release`, a linter's
+/// `build_sa`), preferring names that start with `build`. A vendored project
+/// with a database of its own is no build directory and is passed over.
+fn find_database(root: &Path) -> Option<PathBuf> {
+    let preferred = [
+        root.join("compile_commands.json"),
+        root.join("build/compile_commands.json"),
+    ];
+    if let Some(found) = preferred.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let looks_like_build = |dir: &Path| {
+        let name = dir
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().to_lowercase());
+        ["build", "out", "cmake-build"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || dir.join("CMakeCache.txt").is_file()
+            || dir.join("build.ninja").is_file()
+    };
+    let mut others: Vec<PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| looks_like_build(dir))
+        .map(|dir| dir.join("compile_commands.json"))
+        .filter(|p| p.is_file())
+        .collect();
+    others.sort_by_key(|p| {
+        let name = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().to_string());
+        (
+            !name.as_deref().is_some_and(|n| n.starts_with("build")),
+            name,
+        )
+    });
+    others.into_iter().next()
+}
+
+/// Whether a directory is a build directory, whatever it is called: CMake or
+/// Ninja output, or a compilation database that is a file of its own (not a
+/// symlink to one elsewhere) beside no `CMakeLists.txt`.
+fn is_build_dir(dir: &Path) -> bool {
+    let database = dir.join("compile_commands.json");
+    let own_database = database
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+        && !dir.join("CMakeLists.txt").exists();
+    own_database
+        || ["CMakeCache.txt", "build.ninja"]
+            .iter()
+            .any(|m| dir.join(m).is_file())
 }
 
 /// The units a compilation database lists under the root, and how many
@@ -237,8 +292,10 @@ fn from_database(
         .map_err(|e| format!("{} is not a compilation database: {e}", db.display()))?;
     let mut units: Vec<TuSpec> = Vec::new();
     let listed = entries.len();
+    // A relative "directory" is relative to the database itself.
+    let db_dir = db.parent().unwrap_or(Path::new("."));
     for entry in entries {
-        let directory = PathBuf::from(entry["directory"].as_str().unwrap_or("."));
+        let directory = absolute(db_dir, entry["directory"].as_str().unwrap_or("."));
         let Some(file) = entry["file"].as_str() else {
             continue;
         };
@@ -376,6 +433,64 @@ mod tests {
             reason.contains("lists 1 files, none of them under"),
             "{reason}"
         );
+    }
+
+    #[test]
+    fn build_directories_are_found_and_skipped_whatever_their_name() {
+        let entry = |dir: &str| {
+            format!(
+                r#"[{{"directory": "{dir}", "command": "c++ -c ../src/a.cc", "file": "../src/a.cc"}}]"#
+            )
+        };
+        let root = project(
+            "build-dirs",
+            &[
+                ("src/a.cc", "int a() { return 0; }\n"),
+                ("build_tools/gen.cc", "int gen() { return 0; }\n"),
+                // A linter's build directory with a generated source.
+                ("build_sa/compile_commands.json", &entry(".")),
+                ("build_sa/generated.cc", "int g() { return 0; }\n"),
+                ("build-debug/CMakeCache.txt", ""),
+                ("build-debug/moc_x.cc", "int m() { return 0; }\n"),
+                // A vendored project with a database of its own.
+                ("extern/CMakeLists.txt", ""),
+                ("extern/compile_commands.json", &entry(".")),
+                ("extern/lib.cc", "int lib() { return 0; }\n"),
+            ],
+        );
+        // Scanning skips build directories but keeps `build_tools` and the
+        // vendored project.
+        let scanned: Vec<String> = from_directory(&root, &[], &[])
+            .iter()
+            .map(|u| u.file.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            scanned,
+            vec!["build_tools/gen.cc", "extern/lib.cc", "src/a.cc"]
+        );
+        // The vendored project's database is not taken for the project's.
+        let vendored = project(
+            "vendored-db",
+            &[
+                ("src/a.cc", "int a() { return 0; }\n"),
+                ("extern/CMakeLists.txt", ""),
+                ("extern/compile_commands.json", &entry(".")),
+            ],
+        );
+        let found = find_database(&vendored);
+        let _ = std::fs::remove_dir_all(&vendored);
+        assert_eq!(found, None);
+        // The linter's database is found, and its relative "directory" is
+        // relative to the database, not to where ruscal runs.
+        let found = discover(&root, None, &[], &[]).expect("discovered");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            found
+                .database
+                .is_some_and(|d| d.ends_with("build_sa/compile_commands.json"))
+        );
+        assert_eq!(found.units.len(), 1);
+        assert!(found.units[0].file.ends_with("src/a.cc"));
     }
 
     #[cfg(unix)]

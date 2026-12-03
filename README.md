@@ -31,9 +31,10 @@ The first build takes a few minutes.
 
 ruscal reads `compile_commands.json` for C++ when the project has one, and
 `Cargo.toml` for Rust. C++ sources can end in `.cpp`, `.cc` or `.cxx`, and
-headers in `.h`, `.hpp` or `.hh`. A C++ module is a directory. ruscal also understands the
-split layout with public headers in `include/<module>`, sources in
-`src/<module>` and private headers in `src/<module>/include`. Try the C++
+headers in `.h`, `.hpp` or `.hh`. A C++ module is a directory. ruscal also
+understands split layouts, where public headers sit in `include/<module>` and
+sources in `src/<module>`, at the root or inside a component such as
+`googletest/`. Try the C++
 sample in `examples/hearth`, the same program in the split layout in
 `examples/hearth-split`, or the Rust sample in `examples/kiln`.
 
@@ -86,10 +87,13 @@ open in draw.io as editable diagrams.
 - If ruscal cannot find libclang, set `LIBCLANG_PATH`, for example to
   `/usr/lib/llvm-21/lib`.
 - If the window stays black on an older WSLg, set `LIBGL_ALWAYS_SOFTWARE=1`.
-- If ruscal finds no sources, check that they are not inside a directory named
-  `build`, `out` or `target`, which ruscal skips. A `compile_commands.json`
-  whose paths point elsewhere, such as one built on Windows, is ignored, and
-  the log says so.
+- ruscal uses the `compile_commands.json` in the root, in `build/` or in
+  another build directory at the root, such as `build_sa/`. Pass
+  `--compile-commands` to choose one. A database whose paths point elsewhere,
+  such as one built on Windows, is ignored, and the log says so.
+- Without a database ruscal scans the root and skips build directories: those
+  named `build`, `out` or `target`, and those that hold `CMakeCache.txt`,
+  `build.ninja` or `compile_commands.json`.
 - A project under `/mnt/c` updates once a second, because WSL sends no file
   events there.
 

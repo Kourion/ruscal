@@ -62,21 +62,33 @@ libclang parses each translation unit. Sources end in `.cpp`, `.cc`, `.cxx`,
 `.ipp`, `.inl`, `.tpp` or `.tcc`. ruscal walks only declarations in files under
 the project root.
 
-A function belongs to the directory of the file that defines it. In a split
-layout, with `include/` and `src/` at the root, `include/net` and `src/net`
-form one module `net`, and the private header directory `src/net/include`
-belongs to `net` too. A function is public when it is declared in a header,
-has external linkage, is outside `detail`, `internal` and `impl` namespaces,
-and is a public member if it is a member. In a split layout the header must be
-under `include/`, so a function declared only in `src/net/include` is
-internal. Everything else is internal too, including anonymous namespaces.
+A function belongs to the directory of the file that defines it. A split is a
+directory with an `include/` (or `inc/`) and a `src/` (or `source/`, `lib/`)
+child. The root can be one, and so can a component such as `googletest/`. In a
+split at the root, `include/net` and `src/net` form one module `net`, and the
+private header directory `src/net/include` belongs to `net` too. In a split
+at `googletest/`, the module is `googletest/net`. When every public header of
+a split sits in one folder that the sources lack, as in fmt's `include/fmt/`
+with a flat `src/`, the sources belong to that folder's module.
 
-ruscal looks for `compile_commands.json` in the root and in `build/`. If the
-database lists no file under the root, for example because it was generated on
-Windows or in a container, ruscal logs that and scans the directory instead.
-The scan matches extensions without regard to case and follows symlinked
-directories once each. It parses each file with `-I` for the root, for
-`include/` and for every `include/` directory between the file and the root.
+A function is public when it is declared in a header, has external linkage, is
+outside `detail`, `internal` and `impl` namespaces, and is a public member if
+it is a member. In a split the header must be under its `include/`, so a
+function declared only in `src/net/include` is internal. Everything else is
+internal too, including anonymous namespaces.
+
+ruscal looks for `compile_commands.json` in the root, then in `build/`, then
+in the other directories at the root, preferring names that start with
+`build`. A relative `directory` in the database is relative to the database
+file. If the database lists no file under the root, for example because it
+was generated on Windows or in a container, ruscal logs that and scans the
+directory instead. The scan matches extensions without regard to case,
+follows symlinked directories once each, and skips build directories: those
+named `build`, `out`, `target` or `cmake-build-*`, and any that hold
+`CMakeCache.txt`, `build.ninja` or `compile_commands.json`. It parses each
+file with `-I` for the root, for `include/` and for every `include/` directory
+between the file and the root. Every parse adds `-w`, because clang would
+print a warning for each warning flag that only GCC knows.
 
 | Call kind | Example | Resolved to |
 |---|---|---|
@@ -85,7 +97,14 @@ directories once each. It parses each file with `-I` for the root, for
 | function pointer | `task.run(ctx)`, `get_handler()(x)` | the functions that can reach the callee |
 | member pointer | `(dev->*rule.then)()` | those functions and their overrides |
 | callable | `std::function`, a template parameter, `std::invoke` | the functions that can reach the callable |
+| direct | `parse(x)` on a local `struct { … } parse;` | the struct's `operator()` |
 | dependent | an unresolved call in a template | every project overload with that name |
+
+In a template, `*it++`, `a * b` and `char(c)` on a template parameter are
+calls to unknown operators or casts. ruscal counts them as unresolved and
+does not list them as indirect call sites. It tells them apart from a call
+through a value by their shape: an operator's first child is its first
+operand, and a cast does not start with its callee.
 
 After a change, ruscal parses only the translation units that include a
 changed file. Editing one source file takes about half a second.

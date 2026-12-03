@@ -195,6 +195,15 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
             });
         }
     }
+    // The seeds come from a hash map; a fixed order keeps views and exports
+    // the same from run to run.
+    flows.sort_by_key(|flow| {
+        let from = match flow.from {
+            FlowSource::Function(f) => (0, f),
+            FlowSource::Slot(s) => (1, s),
+        };
+        (flow.to, from)
+    });
 
     let mut indirect_sites = Vec::new();
     for site in sites {
@@ -288,10 +297,27 @@ fn library_calls(
 /// Maps files to module paths.
 #[derive(Default)]
 struct ModuleMap {
-    /// Headers and sources live in parallel `include/` and `src/` trees.
-    split_layout: bool,
+    /// Directories whose headers and sources live in parallel `include/`
+    /// and `src/` trees, outermost first.
+    splits: Vec<Split>,
     /// Files whose module the language decides (Rust).
     explicit: HashMap<String, String>,
+}
+
+/// A directory with parallel `include/` and `src/` trees: the root, or a
+/// component such as `googletest/`.
+struct Split {
+    /// The directory, empty for the root.
+    dir: String,
+    /// The one folder all public headers sit in (`include/fmt/`) when the
+    /// sources have no folder of that name: the sources belong to it too.
+    namespace: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tree {
+    Include,
+    Source,
 }
 
 const INCLUDE_DIRS: &[&str] = &["include", "inc"];
@@ -303,60 +329,120 @@ impl ModuleMap {
         explicit: impl Iterator<Item = (String, String)>,
     ) -> Self {
         let explicit: HashMap<String, String> = explicit.collect();
-        let tops: BTreeSet<&str> = files
-            .filter(|f| !explicit.contains_key(*f))
-            .filter_map(|f| f.split_once('/').map(|(top, _)| top))
-            .collect();
-        let split_layout = tops.iter().any(|t| INCLUDE_DIRS.contains(t))
-            && tops.iter().any(|t| SOURCE_DIRS.contains(t));
-        ModuleMap {
-            split_layout,
-            explicit,
+        let files: Vec<&String> = files.filter(|f| !explicit.contains_key(*f)).collect();
+        // Directories with an include-like and a source-like child.
+        let mut with_include: BTreeSet<String> = BTreeSet::new();
+        let mut with_source: BTreeSet<String> = BTreeSet::new();
+        for file in &files {
+            let parts: Vec<&str> = file.split('/').collect();
+            for i in 0..parts.len().saturating_sub(1) {
+                let dir = parts[..i].join("/");
+                if INCLUDE_DIRS.contains(&parts[i]) {
+                    with_include.insert(dir);
+                } else if SOURCE_DIRS.contains(&parts[i]) {
+                    with_source.insert(dir);
+                }
+            }
         }
+        let mut dirs: Vec<String> = with_include.intersection(&with_source).cloned().collect();
+        dirs.sort_by_key(|d| (depth(d), d.clone()));
+        let mut map = ModuleMap {
+            splits: dirs
+                .into_iter()
+                .map(|dir| Split {
+                    dir,
+                    namespace: None,
+                })
+                .collect(),
+            explicit,
+        };
+        for i in 0..map.splits.len() {
+            let namespace = map.namespace_of(i, &files);
+            map.splits[i].namespace = namespace;
+        }
+        map
+    }
+
+    /// The folder every public header of a split sits in, if the split's
+    /// sources do not have it.
+    fn namespace_of(&self, split: usize, files: &[&String]) -> Option<String> {
+        let mut folders: BTreeSet<&str> = BTreeSet::new();
+        let mut sources: Vec<&str> = Vec::new();
+        for file in files {
+            match self.locate(file) {
+                Some((s, Tree::Include, rest)) if s == split => {
+                    folders.insert(rest.split_once('/').map_or("", |(top, _)| top));
+                }
+                Some((s, Tree::Source, rest)) if s == split => sources.push(rest),
+                _ => {}
+            }
+        }
+        let [folder] = folders.into_iter().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let in_sources = sources
+            .iter()
+            .any(|rest| rest.split_once('/').is_some_and(|(top, _)| top == folder));
+        (!folder.is_empty() && !in_sources).then(|| folder.to_string())
+    }
+
+    /// The split a file is in, which of its trees, and the path inside it.
+    fn locate<'f>(&self, file: &'f str) -> Option<(usize, Tree, &'f str)> {
+        for (i, split) in self.splits.iter().enumerate() {
+            let inner = if split.dir.is_empty() {
+                file
+            } else {
+                match file
+                    .strip_prefix(split.dir.as_str())
+                    .and_then(|r| r.strip_prefix('/'))
+                {
+                    Some(inner) => inner,
+                    None => continue,
+                }
+            };
+            let Some((top, rest)) = inner.split_once('/') else {
+                continue;
+            };
+            if INCLUDE_DIRS.contains(&top) {
+                return Some((i, Tree::Include, rest));
+            } else if SOURCE_DIRS.contains(&top) {
+                return Some((i, Tree::Source, rest));
+            }
+        }
+        None
     }
 
     /// Whether a declaration here can make a function public: in a split
-    /// layout only headers under the top `include/` tree can.
+    /// only headers under its `include/` tree can.
     fn is_public_location(&self, file: &str) -> bool {
-        if self.explicit.contains_key(file) || !self.split_layout {
+        if self.explicit.contains_key(file) {
             return true;
         }
-        file.split_once('/')
-            .is_some_and(|(top, _)| INCLUDE_DIRS.contains(&top))
+        !matches!(self.locate(file), Some((_, Tree::Source, _)))
     }
 
     fn module_of(&self, file: &str) -> String {
         if let Some(module) = self.explicit.get(file) {
             return module.clone();
         }
-        let module = self.directory_module(file);
-        // A private `include/` directory inside a module belongs to it.
-        let mut parts: Vec<&str> = module.split('/').collect();
-        if self.split_layout {
-            parts = parts
-                .iter()
-                .enumerate()
-                .filter(|(i, p)| *i == 0 || !INCLUDE_DIRS.contains(p))
-                .map(|(_, p)| *p)
-                .collect();
+        let Some((split, tree, rest)) = self.locate(file) else {
+            return directory(file).to_string();
+        };
+        let split = &self.splits[split];
+        // A private `include/` folder inside a module belongs to the module.
+        let mut parts: Vec<&str> = directory(rest)
+            .split('/')
+            .filter(|p| !p.is_empty() && !INCLUDE_DIRS.contains(p))
+            .collect();
+        if tree == Tree::Source
+            && let Some(namespace) = &split.namespace
+        {
+            parts.insert(0, namespace);
+        }
+        if !split.dir.is_empty() {
+            parts.insert(0, &split.dir);
         }
         parts.join("/")
-    }
-
-    fn directory_module(&self, file: &str) -> String {
-        let directory = file.rsplit_once('/').map_or("", |(dir, _)| dir);
-        if self.split_layout
-            && let Some((top, rest)) = directory.split_once('/')
-        {
-            if INCLUDE_DIRS.contains(&top) || SOURCE_DIRS.contains(&top) {
-                return rest.to_string();
-            }
-        } else if self.split_layout
-            && (INCLUDE_DIRS.contains(&directory) || SOURCE_DIRS.contains(&directory))
-        {
-            return String::new();
-        }
-        directory.to_string()
     }
 
     fn modules<'a>(&self, files: impl Iterator<Item = &'a String>) -> Vec<Module> {
@@ -888,6 +974,18 @@ fn call_kind(kind: IndirectKind) -> CallKind {
     }
 }
 
+fn depth(dir: &str) -> usize {
+    if dir.is_empty() {
+        0
+    } else {
+        dir.matches('/').count() + 1
+    }
+}
+
+fn directory(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,5 +1014,62 @@ mod tests {
         assert_eq!(map.module_of("src/util/math/include/sum.hpp"), "util/math");
         assert!(map.is_public_location("include/net/a.hpp"));
         assert!(!map.is_public_location("src/net/include/detail.hpp"));
+    }
+
+    #[test]
+    fn a_library_folder_in_include_takes_the_flat_sources() {
+        // fmt and spdlog: include/fmt/*.h with src/*.cc.
+        let files = [
+            "include/fmt/format.h".to_string(),
+            "include/fmt/detail/x.h".to_string(),
+            "src/format.cc".to_string(),
+            "test/format-test.cc".to_string(),
+        ];
+        let map = ModuleMap::new(files.iter(), std::iter::empty());
+        assert_eq!(map.module_of("include/fmt/format.h"), "fmt");
+        assert_eq!(map.module_of("src/format.cc"), "fmt");
+        assert_eq!(map.module_of("include/fmt/detail/x.h"), "fmt/detail");
+        assert_eq!(map.module_of("test/format-test.cc"), "test");
+        // SFML: the same folder on both sides stays as it is.
+        let files = [
+            "include/SFML/System/Clock.hpp".to_string(),
+            "src/SFML/System/Clock.cpp".to_string(),
+        ];
+        let map = ModuleMap::new(files.iter(), std::iter::empty());
+        assert_eq!(map.module_of("src/SFML/System/Clock.cpp"), "SFML/System");
+        assert_eq!(
+            map.module_of("include/SFML/System/Clock.hpp"),
+            "SFML/System"
+        );
+    }
+
+    #[test]
+    fn components_can_have_their_own_include_and_src() {
+        // googletest: googletest/{include/gtest,src} and googlemock likewise.
+        let files = [
+            "googletest/include/gtest/gtest.h".to_string(),
+            "googletest/include/gtest/internal/port.h".to_string(),
+            "googletest/src/gtest.cc".to_string(),
+            "googlemock/include/gmock/gmock.h".to_string(),
+            "googlemock/src/gmock.cc".to_string(),
+            "googletest/test/gtest_unittest.cc".to_string(),
+        ];
+        let map = ModuleMap::new(files.iter(), std::iter::empty());
+        assert_eq!(map.module_of("googletest/src/gtest.cc"), "googletest/gtest");
+        assert_eq!(
+            map.module_of("googletest/include/gtest/gtest.h"),
+            "googletest/gtest"
+        );
+        assert_eq!(
+            map.module_of("googletest/include/gtest/internal/port.h"),
+            "googletest/gtest/internal"
+        );
+        assert_eq!(map.module_of("googlemock/src/gmock.cc"), "googlemock/gmock");
+        assert_eq!(
+            map.module_of("googletest/test/gtest_unittest.cc"),
+            "googletest/test"
+        );
+        assert!(!map.is_public_location("googletest/src/gtest.cc"));
+        assert!(map.is_public_location("googletest/include/gtest/gtest.h"));
     }
 }

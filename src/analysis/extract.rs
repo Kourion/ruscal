@@ -83,9 +83,13 @@ impl Extractor<'_> {
                 return facts;
             }
         };
+        // Warnings are of no use here, and clang would print one to stderr
+        // for every warning flag only GCC knows.
+        let mut args = spec.args.clone();
+        args.push("-w".to_string());
         let parsed = index
             .parser(&spec.file)
-            .arguments(&spec.args)
+            .arguments(&args)
             .skip_function_bodies(false)
             .parse();
         match parsed {
@@ -958,6 +962,29 @@ impl<'f> Walker<'f> {
                 }
             }
             Some(target) if is_slot_kind(target.get_kind()) => {
+                // An object of a class with its own call operator, such as a
+                // local `struct { … } parse;`, calls that operator.
+                let operators: Vec<String> = target
+                    .get_type()
+                    .map(functor_operators)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|op| self.in_project(op))
+                    .filter_map(function_key)
+                    .collect();
+                if operators.len() == 1 {
+                    let key = operators.into_iter().next().unwrap_or_default();
+                    return CallShape::Direct {
+                        key,
+                        dynamic: false,
+                        args,
+                    };
+                } else if !operators.is_empty() {
+                    return CallShape::Dependent {
+                        keys: operators,
+                        args,
+                    };
+                }
                 let through = match self.slot_of_declaration(target) {
                     Some(slot) => vec![Val::Slot(slot)],
                     None => callee_expr.map(|c| self.eval(c)).unwrap_or_default(),
@@ -974,7 +1001,7 @@ impl<'f> Walker<'f> {
                     args,
                 }
             }
-            _ => self.unreferenced_call(callee_expr, args),
+            _ => self.unreferenced_call(call, callee_expr, args),
         }
     }
 
@@ -982,12 +1009,22 @@ impl<'f> Walker<'f> {
     /// template-dependent calls, calls of call results.
     fn unreferenced_call<'tu>(
         &mut self,
+        call: Entity<'tu>,
         callee_expr: Option<Entity<'tu>>,
         mut args: Vec<Entity<'tu>>,
     ) -> CallShape<'tu> {
-        let Some(callee) = callee_expr.map(strip) else {
+        let Some(written) = callee_expr else {
             return CallShape::Unresolved;
         };
+        let callee = strip(written);
+        let named = matches!(callee.get_kind(), K::DeclRefExpr | K::OverloadedDeclRef);
+        // An operator or a cast on a template parameter (`*it++`, `a * b`,
+        // `char(c)`) is no call through a value. An operator's first child
+        // is its first operand; a call's first child is never an argument.
+        let operator = args.first() == Some(&written);
+        if operator || (!named && !has_call_syntax(call, written)) {
+            return CallShape::Unresolved;
+        }
         match callee.get_kind() {
             K::BinaryOperator => {
                 // (obj.*pmf)(…) / (ptr->*pmf)(…)
@@ -1413,6 +1450,56 @@ fn lambda_key(closure: Entity<'_>) -> Option<String> {
     Some(format!("λ@{name}:{}:{}", at.line, at.column))
 }
 
+/// The `operator()` declarations of a class type that is not a lambda's.
+fn functor_operators(ty: Type<'_>) -> Vec<Entity<'_>> {
+    let ty = ty.get_canonical_type();
+    if ty.get_kind() != TypeKind::Record {
+        return Vec::new();
+    }
+    let Some(class) = ty.get_declaration() else {
+        return Vec::new();
+    };
+    if is_lambda_class(class) {
+        return Vec::new();
+    }
+    class
+        .get_children()
+        .into_iter()
+        .filter(|c| {
+            matches!(c.get_kind(), K::Method | K::FunctionTemplate)
+                && c.get_name().as_deref() == Some("operator()")
+        })
+        .collect()
+}
+
+/// Whether a call is written as `callee(arguments)`: the callee starts the
+/// call and a parenthesis follows it. Inside a macro only the start is
+/// compared, where the tokens were spelled.
+fn has_call_syntax(call: Entity<'_>, callee: Entity<'_>) -> bool {
+    let (Some(call_range), Some(callee_range)) = (call.get_range(), callee.get_range()) else {
+        return true;
+    };
+    let call_start = call_range.get_start().get_spelling_location();
+    let callee_start = callee_range.get_start().get_spelling_location();
+    if call_start.file.map(|f| f.get_path()) != callee_start.file.map(|f| f.get_path()) {
+        return true;
+    }
+    if call_start.offset != callee_start.offset {
+        return false;
+    }
+    let in_macro = call_range.get_start().get_expansion_location().offset
+        != call_range.get_start().get_file_location().offset;
+    if in_macro {
+        return true;
+    }
+    let callee_end = callee_range.get_end().get_file_location().offset;
+    call_range
+        .tokenize()
+        .into_iter()
+        .find(|t| t.get_range().get_start().get_file_location().offset >= callee_end)
+        .is_none_or(|t| t.get_spelling() == "(")
+}
+
 /// The `operator()` of a lambda's closure type.
 fn lambda_operator(lambda: Entity<'_>) -> Option<Entity<'_>> {
     let closure = lambda.get_type()?.get_declaration()?;
@@ -1528,11 +1615,7 @@ fn scope_names(e: Entity<'_>) -> Vec<String> {
                 if is_lambda_class(parent) {
                     names.push("λ".to_string());
                 } else {
-                    names.push(
-                        parent
-                            .get_name()
-                            .unwrap_or_else(|| "(anonymous)".to_string()),
-                    );
+                    names.push(class_name(parent));
                 }
             }
             K::FunctionDecl | K::Method | K::FunctionTemplate => {
@@ -1545,6 +1628,34 @@ fn scope_names(e: Entity<'_>) -> Vec<String> {
     }
     names.reverse();
     names
+}
+
+/// A class's name. clang names an unnamed class after its location, with
+/// the full path; `struct { … } parse;` is named after its variable instead.
+fn class_name(class: Entity<'_>) -> String {
+    match class.get_name() {
+        Some(name) if !name.starts_with('(') => name,
+        _ => declared_variable(class).unwrap_or_else(|| "(anonymous)".to_string()),
+    }
+}
+
+/// The variable a class definition declares: the identifier after its `}`.
+fn declared_variable(class: Entity<'_>) -> Option<String> {
+    let end = class.get_range()?.get_end();
+    let at = end.get_file_location();
+    let file = at.file?;
+    let length = file.get_contents().map_or(0, |c| c.len() as u32);
+    let stop = (at.offset + 200).min(length);
+    if stop <= at.offset {
+        return None;
+    }
+    let range = clang::source::SourceRange::new(end, file.get_offset_location(stop));
+    range
+        .tokenize()
+        .into_iter()
+        .find(|t| t.get_spelling() != "}")
+        .filter(|t| t.get_kind() == TokenKind::Identifier)
+        .map(|t| t.get_spelling())
 }
 
 fn qualified(scopes: &[String], name: &str) -> String {
@@ -1643,6 +1754,14 @@ const LIBC_HEADERS: &[&str] = &[
     "spawn",
     "regex",
     "iconv",
+    "resolv",
+    "ifaddrs",
+    "getopt",
+    "langinfo",
+    "err",
+    "error",
+    "ftw",
+    "wordexp",
 ];
 /// Directories below the system include root that belong to the C library.
 const LIBC_DIRS: &[&str] = &[
@@ -1703,13 +1822,17 @@ pub fn library_name(header: &Path, include_dirs: &[PathBuf], packages: &[String]
     if parts.iter().any(|p| p == "c++") {
         return "std".to_string();
     }
-    // Compiler headers (stddef.h, …) in GCC's or Clang's resource directory:
-    // `…/lib/gcc/<target>/<version>/include`, `…/lib/clang/<version>/include`.
+    // Compiler headers (stddef.h, emmintrin.h, …) in GCC's or Clang's
+    // resource directory: `…/lib/gcc/<target>/<version>/include`,
+    // `…/lib/clang/<version>/include`, or Ubuntu's
+    // `/usr/include/clang/<version>/include`.
     let resource = parts
         .iter()
         .position(|p| p == "clang" || p == "gcc")
         .is_some_and(|i| {
-            i > 0 && parts[i - 1] == "lib" && parts[i..].iter().any(|p| p == "include")
+            i > 0
+                && matches!(parts[i - 1].as_str(), "lib" | "lib64" | "include")
+                && parts[i + 1..].iter().any(|p| p == "include")
         });
     if resource {
         return "libc".to_string();
@@ -1739,8 +1862,16 @@ pub fn library_name(header: &Path, include_dirs: &[PathBuf], packages: &[String]
             .iter()
             .find(|(p, _)| p == package)
             .map(|(_, a)| *a);
+        // `libssh2_sftp.h` belongs to the Libssh2 package.
+        let lower = name.to_ascii_lowercase();
+        let extends = |base: &str| {
+            lower
+                .strip_prefix(&base.to_ascii_lowercase())
+                .is_some_and(|rest| rest.starts_with(['_', '-']))
+        };
         if package.eq_ignore_ascii_case(&name)
             || alias.is_some_and(|a| a.eq_ignore_ascii_case(&name))
+            || extends(package)
         {
             return package.clone();
         }
@@ -1767,6 +1898,17 @@ mod tests {
         ];
         let name = |h: &str| library_name(Path::new(h), &dirs, &packages);
         assert_eq!(name("/usr/include/c++/13/bits/stl_vector.h"), "std");
+        assert_eq!(
+            name("/usr/include/clang/18.1.3/include/emmintrin.h"),
+            "libc"
+        );
+        assert_eq!(name("/usr/include/resolv.h"), "libc");
+        assert_eq!(name("/usr/include/zlib_extra.h"), "ZLIB");
+        assert_eq!(name("/usr/include/zlibrary.h"), "zlibrary");
+        assert_eq!(
+            name("/usr/lib/llvm-18/lib/clang/18/include/stddef.h"),
+            "libc"
+        );
         assert_eq!(
             name("/usr/include/x86_64-linux-gnu/c++/13/bits/c++config.h"),
             "std"

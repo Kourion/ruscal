@@ -156,8 +156,10 @@ impl Session {
         if project.units.is_empty() && project.cargo_manifest.is_none() {
             return Err(format!(
                 "no C++ sources (.cpp, .cc, .cxx, .c++, .C) and no Cargo.toml found under {}. \
-                 Directories named build, out, target, node_modules, CMakeFiles or \
-                 cmake-build-*, hidden directories and --exclude directories are not searched",
+                 Build directories (named build, out, target, node_modules, CMakeFiles or \
+                 cmake-build-*, or holding CMakeCache.txt, build.ninja or \
+                 compile_commands.json), hidden directories and --exclude directories \
+                 are not searched",
                 project.root.display()
             ));
         }
@@ -333,6 +335,79 @@ mod tests {
         expect("f(x)", &["λ", "math::negate"]);
         expect("(self.attempt)()", &["λ"]);
         expect("next()", &["λ"]);
+    }
+
+    #[test]
+    fn templates_keep_operators_and_call_local_functors() {
+        // fmt and SFML: a callable struct in a template, and operators on
+        // template parameters with a project operator in scope.
+        let root =
+            std::env::temp_dir().join(format!("ruscal-test-templates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).expect("writable");
+        std::fs::write(
+            root.join("src/t.cc"),
+            r#"#include <iterator>
+namespace n {
+void sink(int) {}
+struct Time { int v; };
+Time operator*(Time a, int b) { return {a.v * b}; }
+template <typename It, typename Out>
+Out copy_bits(It begin, It end, Out output) {
+    while (begin != end) *output++ = static_cast<char>(*begin++);
+    return output;
+}
+template <typename Char>
+const Char* parse(const Char* begin, const Char* end) {
+    auto enter = [&](int s) { sink(s); };
+    struct {
+        int base;
+        void operator()(int x) const { sink(base + x); }
+    } presentation{1};
+    for (; begin != end; ++begin) {
+        Char c = Char(*begin);
+        enter(c);
+        presentation(2);
+    }
+    return begin;
+}
+}  // namespace n
+int main() {
+    char buf[4]{};
+    n::copy_bits(buf, buf + 2, buf + 2);
+    n::parse(buf, buf + 4);
+}
+"#,
+        )
+        .expect("writable");
+        let settings = Settings {
+            root: root.clone(),
+            compile_commands: None,
+            extra_args: vec!["-std=c++20".to_string()],
+            exclude: Vec::new(),
+        };
+        let program = analyze_once(&settings).expect("the sample analyses");
+        let _ = std::fs::remove_dir_all(&root);
+        let sites: Vec<&str> = program
+            .indirect_sites
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(sites, vec!["enter(c)"]);
+        let name = |id: model::FunctionId| program.functions[id].qualified.as_str();
+        let functor = "n::parse::presentation::operator()";
+        assert!(
+            program
+                .calls
+                .iter()
+                .any(|c| name(c.caller) == "n::parse" && name(c.callee) == functor),
+            "{:?}",
+            program
+                .functions
+                .iter()
+                .map(|f| &f.qualified)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
