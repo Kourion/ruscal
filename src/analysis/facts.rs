@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// File extensions of C++ headers.
+/// File extensions of C++ headers, matched without regard to case.
 pub const HEADER_EXTENSIONS: &[&str] =
     &["h", "hh", "hpp", "hxx", "h++", "ipp", "inl", "tpp", "tcc"];
 
@@ -30,7 +30,7 @@ pub const HEADER_EXTENSIONS: &[&str] =
 pub fn is_header(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| HEADER_EXTENSIONS.contains(&e))
+        .is_some_and(|e| HEADER_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// One translation unit to parse.

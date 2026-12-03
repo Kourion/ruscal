@@ -15,6 +15,8 @@ use serde_json::Value;
 
 use super::facts::{TuSpec, is_header};
 
+/// C++ source extensions, matched without regard to case. Only `.C` is
+/// matched exactly, since `.c` is a C file.
 const SOURCE_EXTENSIONS: &[&str] = &["cpp", "cc", "cxx", "c++", "cp", "C"];
 /// Directory names never scanned (in addition to hidden directories).
 const SKIPPED_DIRS: &[&str] = &["build", "out", "target", "node_modules", "CMakeFiles"];
@@ -27,6 +29,9 @@ pub struct Project {
     pub database: Option<PathBuf>,
     /// `Cargo.toml` in the root, if any.
     pub cargo_manifest: Option<PathBuf>,
+    /// Why the compilation database was not used, if it was found but
+    /// listed no file under the root.
+    pub database_ignored: Option<String>,
     /// Package names from `find_package(…)` in the project's CMake files.
     pub packages: Vec<String>,
 }
@@ -72,10 +77,26 @@ pub fn discover(
         .into_iter()
         .find(|p| p.is_file()),
     };
+    let mut database_ignored = None;
     let units = match &database {
-        Some(db) => from_database(&root, db, extra_args, exclude)?,
+        Some(db) => {
+            let (units, listed) = from_database(&root, db, extra_args, exclude)?;
+            if units.is_empty() {
+                // A database from another machine, a container or an old
+                // checkout: its paths point elsewhere. Scan the directory.
+                database_ignored = Some(format!(
+                    "{} lists {listed} files, none of them under {}; scanning the directory instead",
+                    db.display(),
+                    root.display()
+                ));
+                from_directory(&root, extra_args, exclude)
+            } else {
+                units
+            }
+        }
         None => from_directory(&root, extra_args, exclude),
     };
+    let database = database.filter(|_| database_ignored.is_none());
     let cargo_manifest = Some(root.join("Cargo.toml")).filter(|p| p.is_file());
     let packages = cmake_packages(&root, exclude);
     Ok(Project {
@@ -83,6 +104,7 @@ pub fn discover(
         units,
         database,
         cargo_manifest,
+        database_ignored,
         packages,
     })
 }
@@ -90,24 +112,16 @@ pub fn discover(
 /// Names given to `find_package(…)` in `CMakeLists.txt` and `*.cmake` files.
 fn cmake_packages(root: &Path, exclude: &[String]) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() {
-                if !is_skipped_dir(&name, exclude) {
-                    stack.push(path);
-                }
-            } else if name == "CMakeLists.txt" || name.ends_with(".cmake") {
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                names.extend(find_package_names(&text));
-            }
+    walk_files(root, exclude, &mut |path| {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        if name == "CMakeLists.txt" || name.ends_with(".cmake") {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            names.extend(find_package_names(&text));
         }
-    }
+    });
     names.into_iter().collect()
 }
 
@@ -176,36 +190,53 @@ fn private_include_dirs<'a>(root: &'a Path, file: &'a Path) -> impl Iterator<Ite
 }
 
 fn collect_sources(dir: &Path, exclude: &[String], out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Ok(kind) = entry.file_type() else {
+    walk_files(dir, exclude, &mut |path| {
+        if is_source(path) {
+            out.push(path.to_path_buf());
+        }
+    });
+}
+
+/// Calls `visit` for every file below `dir`, skipping excluded directories.
+/// Follows symlinked directories but enters each real directory once, so a
+/// symlink loop ends.
+fn walk_files(dir: &Path, exclude: &[String], visit: &mut dyn FnMut(&Path)) {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if !visited.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        if kind.is_dir() {
-            if !is_skipped_dir(&name, exclude) {
-                collect_sources(&path, exclude, out);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if !is_skipped_dir(&entry.file_name().to_string_lossy(), exclude) {
+                    stack.push(path);
+                }
+            } else {
+                visit(&path);
             }
-        } else if is_source(&path) {
-            out.push(path);
         }
     }
 }
 
+/// The units a compilation database lists under the root, and how many
+/// entries it has in all.
 fn from_database(
     root: &Path,
     db: &Path,
     extra_args: &[String],
     exclude: &[String],
-) -> Result<Vec<TuSpec>, String> {
+) -> Result<(Vec<TuSpec>, usize), String> {
     let text =
         std::fs::read_to_string(db).map_err(|e| format!("cannot read {}: {e}", db.display()))?;
     let entries: Vec<Value> = serde_json::from_str(&text)
         .map_err(|e| format!("{} is not a compilation database: {e}", db.display()))?;
     let mut units: Vec<TuSpec> = Vec::new();
+    let listed = entries.len();
     for entry in entries {
         let directory = PathBuf::from(entry["directory"].as_str().unwrap_or("."));
         let Some(file) = entry["file"].as_str() else {
@@ -230,7 +261,7 @@ fn from_database(
         units.push(TuSpec { file, args });
     }
     units.sort_by(|a, b| a.file.cmp(&b.file));
-    Ok(units)
+    Ok((units, listed))
 }
 
 fn inside_root(root: &Path, file: &Path, exclude: &[String]) -> bool {
@@ -296,14 +327,67 @@ fn absolute(directory: &Path, path: &str) -> PathBuf {
 }
 
 fn has_extension(path: &Path, list: &[&str]) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| list.contains(&e))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        list.contains(&e) || (e.len() > 1 && list.contains(&e.to_ascii_lowercase().as_str()))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project in a fresh temporary directory: `files` are (path, text).
+    fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ruscal-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("has a parent")).expect("writable");
+            std::fs::write(path, text).expect("writable");
+        }
+        root
+    }
+
+    #[test]
+    fn a_database_from_elsewhere_falls_back_to_scanning() {
+        // Built on Windows, then opened in WSL: no entry points into the root.
+        let database = r#"[{"directory": "C:/work/app/build",
+                            "command": "cl.exe /c C:/work/app/src/main.cc",
+                            "file": "C:/work/app/src/main.cc"}]"#;
+        let root = project(
+            "stale-db",
+            &[
+                ("build/compile_commands.json", database),
+                ("src/main.cc", "int main() { return 0; }\n"),
+                ("src/UTIL.CPP", "int util() { return 1; }\n"),
+            ],
+        );
+        let found = discover(&root, None, &[], &[]).expect("discovered");
+        let _ = std::fs::remove_dir_all(&root);
+        let names: Vec<String> = found
+            .units
+            .iter()
+            .map(|u| u.file.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["UTIL.CPP", "main.cc"]);
+        assert!(found.database.is_none());
+        let reason = found.database_ignored.expect("says why");
+        assert!(
+            reason.contains("lists 1 files, none of them under"),
+            "{reason}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directories_are_scanned_once() {
+        let root = project("symlinks", &[("real/a.cc", "int a() { return 0; }\n")]);
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked")).expect("symlink");
+        std::os::unix::fs::symlink(&root, root.join("real/loop")).expect("symlink");
+        let found = discover(&root, None, &[], &[]).expect("discovered");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.units.len(), 1, "{:?}", found.units);
+    }
 
     #[test]
     fn find_package_names_are_read() {
@@ -337,6 +421,10 @@ mod tests {
         assert!(is_header(Path::new("a/b.hpp")));
         assert!(is_source(Path::new("a/b.cc")));
         assert!(is_header(Path::new("a/b.h")));
+        // Case does not matter, except that `.c` is C and `.C` is C++.
+        assert!(is_source(Path::new("A/B.CPP")) && is_source(Path::new("a/b.Cc")));
+        assert!(is_header(Path::new("A/B.H")) && is_header(Path::new("a/b.HPP")));
+        assert!(is_source(Path::new("a/b.C")) && !is_source(Path::new("a/b.c")));
         assert!(is_relevant(Path::new("a/b.cc")) && is_relevant(Path::new("a/b.h")));
         assert!(!is_relevant(Path::new("a/b.txt")));
         assert!(is_relevant(Path::new("build/compile_commands.json")));

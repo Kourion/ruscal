@@ -71,9 +71,12 @@ and is a public member if it is a member. In a split layout the header must be
 under `include/`, so a function declared only in `src/net/include` is
 internal. Everything else is internal too, including anonymous namespaces.
 
-Without a compilation database, ruscal parses each file with `-I` for the
-root, for `include/` and for every `include/` directory between the file and
-the root.
+ruscal looks for `compile_commands.json` in the root and in `build/`. If the
+database lists no file under the root, for example because it was generated on
+Windows or in a container, ruscal logs that and scans the directory instead.
+The scan matches extensions without regard to case and follows symlinked
+directories once each. It parses each file with `-I` for the root, for
+`include/` and for every `include/` directory between the file and the root.
 
 | Call kind | Example | Resolved to |
 |---|---|---|

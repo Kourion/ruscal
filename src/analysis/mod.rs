@@ -150,9 +150,14 @@ impl Session {
             &s.extra_args,
             &s.exclude,
         )?;
+        if let Some(reason) = &project.database_ignored {
+            crate::warn!("{reason}");
+        }
         if project.units.is_empty() && project.cargo_manifest.is_none() {
             return Err(format!(
-                "no C++ source files and no Cargo.toml found under {}",
+                "no C++ sources (.cpp, .cc, .cxx, .c++, .C) and no Cargo.toml found under {}. \
+                 Directories named build, out, target, node_modules, CMakeFiles or \
+                 cmake-build-*, hidden directories and --exclude directories are not searched",
                 project.root.display()
             ));
         }

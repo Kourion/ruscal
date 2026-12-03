@@ -86,6 +86,10 @@ open in draw.io as editable diagrams.
 - If ruscal cannot find libclang, set `LIBCLANG_PATH`, for example to
   `/usr/lib/llvm-21/lib`.
 - If the window stays black on an older WSLg, set `LIBGL_ALWAYS_SOFTWARE=1`.
+- If ruscal finds no sources, check that they are not inside a directory named
+  `build`, `out` or `target`, which ruscal skips. A `compile_commands.json`
+  whose paths point elsewhere, such as one built on Windows, is ignored, and
+  the log says so.
 - A project under `/mnt/c` updates once a second, because WSL sends no file
   events there.
 
