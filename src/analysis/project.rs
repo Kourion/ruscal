@@ -1,0 +1,321 @@
+//! Finds what to analyse: the translation units of the C++ part and the
+//! compiler arguments to parse each of them with, and the Cargo manifest of
+//! the Rust part.
+//!
+//! C++ arguments come from a `compile_commands.json` when one is given or
+//! found (in the root or in `build/`); otherwise every source file under the
+//! root is parsed with `-std=c++20 -I<root>` plus any extra arguments. A
+//! `Cargo.toml` in the root makes the project (also) a Rust project.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::facts::{TuSpec, is_header};
+
+const SOURCE_EXTENSIONS: &[&str] = &["cpp", "cc", "cxx", "c++", "cp", "C"];
+/// Directory names never scanned (in addition to hidden directories).
+const SKIPPED_DIRS: &[&str] = &["build", "out", "target", "node_modules", "CMakeFiles"];
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub root: PathBuf,
+    pub units: Vec<TuSpec>,
+    /// The compilation database used, if any.
+    pub database: Option<PathBuf>,
+    /// `Cargo.toml` in the root, if any.
+    pub cargo_manifest: Option<PathBuf>,
+    /// Package names from `find_package(…)` in the project's CMake files.
+    pub packages: Vec<String>,
+}
+
+pub fn is_source(path: &Path) -> bool {
+    has_extension(path, SOURCE_EXTENSIONS)
+}
+
+/// Whether a change to this file can change the analysis result.
+pub fn is_relevant(path: &Path) -> bool {
+    is_source(path)
+        || is_header(path)
+        || has_extension(path, &["rs"])
+        || path
+            .file_name()
+            .is_some_and(|n| n == "compile_commands.json" || n == "Cargo.toml")
+}
+
+/// Whether a directory (by name) is skipped when scanning for sources.
+pub fn is_skipped_dir(name: &str, extra: &[String]) -> bool {
+    name.starts_with('.')
+        || name.starts_with("cmake-build")
+        || SKIPPED_DIRS.contains(&name)
+        || extra.iter().any(|e| e == name)
+}
+
+/// Builds the list of translation units to analyse.
+pub fn discover(
+    root: &Path,
+    database: Option<&Path>,
+    extra_args: &[String],
+    exclude: &[String],
+) -> Result<Project, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("cannot open project root {}: {e}", root.display()))?;
+    let database = match database {
+        Some(path) => Some(path.to_path_buf()),
+        None => [
+            root.join("compile_commands.json"),
+            root.join("build/compile_commands.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file()),
+    };
+    let units = match &database {
+        Some(db) => from_database(&root, db, extra_args, exclude)?,
+        None => from_directory(&root, extra_args, exclude),
+    };
+    let cargo_manifest = Some(root.join("Cargo.toml")).filter(|p| p.is_file());
+    let packages = cmake_packages(&root, exclude);
+    Ok(Project {
+        root,
+        units,
+        database,
+        cargo_manifest,
+        packages,
+    })
+}
+
+/// Names given to `find_package(…)` in `CMakeLists.txt` and `*.cmake` files.
+fn cmake_packages(root: &Path, exclude: &[String]) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !is_skipped_dir(&name, exclude) {
+                    stack.push(path);
+                }
+            } else if name == "CMakeLists.txt" || name.ends_with(".cmake") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                names.extend(find_package_names(&text));
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+fn find_package_names(cmake: &str) -> Vec<String> {
+    let lower = cmake.to_ascii_lowercase();
+    let mut names = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("find_package") {
+        let start = from + at + "find_package".len();
+        from = start;
+        let rest = cmake[start..].trim_start();
+        let Some(rest) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let name: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn from_directory(root: &Path, extra_args: &[String], exclude: &[String]) -> Vec<TuSpec> {
+    let mut files = Vec::new();
+    collect_sources(root, exclude, &mut files);
+    files.sort();
+    let mut args = vec![
+        "-x".to_string(),
+        "c++".to_string(),
+        "-std=c++20".to_string(),
+    ];
+    args.push(format!("-I{}", root.display()));
+    args.extend(extra_args.iter().cloned());
+    files
+        .into_iter()
+        .map(|file| TuSpec {
+            file,
+            args: args.clone(),
+        })
+        .collect()
+}
+
+fn collect_sources(dir: &Path, exclude: &[String], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if !is_skipped_dir(&name, exclude) {
+                collect_sources(&path, exclude, out);
+            }
+        } else if is_source(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn from_database(
+    root: &Path,
+    db: &Path,
+    extra_args: &[String],
+    exclude: &[String],
+) -> Result<Vec<TuSpec>, String> {
+    let text =
+        std::fs::read_to_string(db).map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+    let entries: Vec<Value> = serde_json::from_str(&text)
+        .map_err(|e| format!("{} is not a compilation database: {e}", db.display()))?;
+    let mut units: Vec<TuSpec> = Vec::new();
+    for entry in entries {
+        let directory = PathBuf::from(entry["directory"].as_str().unwrap_or("."));
+        let Some(file) = entry["file"].as_str() else {
+            continue;
+        };
+        let file = absolute(&directory, file);
+        let file = file.canonicalize().unwrap_or(file);
+        if !inside_root(root, &file, exclude) || units.iter().any(|u| u.file == file) {
+            continue;
+        }
+        let raw: Vec<String> = if let Some(list) = entry["arguments"].as_array() {
+            list.iter()
+                .filter_map(|a| a.as_str().map(str::to_string))
+                .collect()
+        } else if let Some(command) = entry["command"].as_str() {
+            shlex::split(command).unwrap_or_default()
+        } else {
+            continue;
+        };
+        let mut args = clean_arguments(&raw, &directory, &file);
+        args.extend(extra_args.iter().cloned());
+        units.push(TuSpec { file, args });
+    }
+    units.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(units)
+}
+
+fn inside_root(root: &Path, file: &Path, exclude: &[String]) -> bool {
+    let Ok(relative) = file.strip_prefix(root) else {
+        return false;
+    };
+    let mut components: Vec<String> = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    components.pop(); // the file name itself
+    !components.iter().any(|dir| is_skipped_dir(dir, exclude))
+}
+
+/// Drops the compiler, output and input from a compile command and makes
+/// include paths absolute.
+fn clean_arguments(raw: &[String], directory: &Path, file: &Path) -> Vec<String> {
+    const WITH_VALUE: &[&str] = &["-o", "-MF", "-MT", "-MQ", "-Xclang"];
+    const PATH_FLAGS: &[&str] = &["-I", "-isystem", "-iquote", "-idirafter", "-include"];
+    let mut out = Vec::new();
+    let mut i = 1; // skip the compiler
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        if WITH_VALUE.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if PATH_FLAGS.contains(&arg) && i + 1 < raw.len() {
+            out.push(arg.to_string());
+            out.push(absolute(directory, &raw[i + 1]).display().to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-I") {
+            out.push(format!("-I{}", absolute(directory, rest).display()));
+        } else if matches!(
+            arg,
+            "-c" | "-S" | "-E" | "-MD" | "-MMD" | "-M" | "-MM" | "--"
+        ) || (arg.starts_with("-o") && arg.len() > 2)
+        {
+            // dropped
+        } else if !arg.starts_with('-') && absolute(directory, arg) == file {
+            // the input file itself
+        } else if !arg.starts_with('-')
+            && absolute(directory, arg).canonicalize().ok().as_deref() == Some(file)
+        {
+            // the input file, spelled differently
+        } else {
+            out.push(arg.to_string());
+        }
+        i += 1;
+    }
+    out
+}
+
+fn absolute(directory: &Path, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        directory.join(path)
+    }
+}
+
+fn has_extension(path: &Path, list: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| list.contains(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_package_names_are_read() {
+        let cmake = "find_package(Threads REQUIRED)\nFIND_PACKAGE( ZLIB 1.2 )\n# find_package\n";
+        assert_eq!(find_package_names(cmake), vec!["Threads", "ZLIB"]);
+    }
+
+    #[test]
+    fn cleans_compile_command() {
+        let raw: Vec<String> = [
+            "/usr/bin/c++",
+            "-Iinc",
+            "-I",
+            "/abs",
+            "-std=c++20",
+            "-o",
+            "x.o",
+            "-c",
+            "/p/a.cpp",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let args = clean_arguments(&raw, Path::new("/p/build"), Path::new("/p/a.cpp"));
+        assert_eq!(args, vec!["-I/p/build/inc", "-I", "/abs", "-std=c++20"]);
+    }
+
+    #[test]
+    fn classifies_files() {
+        assert!(is_source(Path::new("a/b.cpp")));
+        assert!(is_header(Path::new("a/b.hpp")));
+        assert!(!is_relevant(Path::new("a/b.txt")));
+        assert!(is_relevant(Path::new("build/compile_commands.json")));
+        assert!(is_skipped_dir(".git", &[]));
+        assert!(is_skipped_dir("cmake-build-debug", &[]));
+        assert!(!is_skipped_dir("core", &[]));
+    }
+}

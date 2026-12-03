@@ -1,0 +1,85 @@
+//! Command-line arguments. Produces plain values; it knows no other module.
+
+use std::path::PathBuf;
+
+use clap::Parser;
+
+/// Static call-graph explorer for C++20 and Rust projects.
+///
+/// Modules are the project's directories (C++) or Rust modules (with a
+/// Cargo.toml in the root). The overview shows which modules call which; each
+/// module opens into its public interface, its internal functions and the
+/// calls that leave it. Calls through function pointers, member pointers,
+/// std::function, closures, dyn Fn and generic parameters are resolved by
+/// tracking where function values flow.
+#[derive(Debug, Parser)]
+#[command(name = "callscope", version)]
+pub struct Args {
+    /// Project root (defaults to the current directory).
+    pub root: Option<PathBuf>,
+
+    /// compile_commands.json to use (default: <root>/compile_commands.json or <root>/build/compile_commands.json).
+    #[arg(long, value_name = "FILE")]
+    pub compile_commands: Option<PathBuf>,
+
+    /// Extra argument passed to clang for every file (repeatable), e.g. --extra-arg=-DNDEBUG.
+    #[arg(long = "extra-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub extra_args: Vec<String>,
+
+    /// Directory name to skip when scanning for sources (repeatable).
+    #[arg(long, value_name = "DIR")]
+    pub exclude: Vec<String>,
+
+    /// View to start in: "modules", "module:<dir>[#<qualified function>]" or
+    /// "pointers[#<file:line>]", e.g. --open "module:core#core::Scheduler::tick".
+    #[arg(long, value_name = "VIEW")]
+    pub open: Option<String>,
+
+    /// Write the view chosen with --open as a draw.io diagram to FILE and
+    /// exit. FILE ending in .svg gives a .drawio.svg, .png a .drawio.png.
+    #[arg(long, value_name = "FILE")]
+    pub export: Option<PathBuf>,
+
+    /// Treat a module that is called from almost everywhere (such as
+    /// logging) as a utility: its callers carry a tag with its name instead
+    /// of an arrow, and it sits in the corner. Repeatable; the module path as
+    /// shown in the overview, e.g. --utility logging --utility util/text.
+    #[arg(long, value_name = "MODULE")]
+    pub utility: Vec<String>,
+
+    /// Which libraries appear as tags on their callers (and in the corner):
+    /// none, added (CMake packages, include directories, Rust crates) or all
+    /// (also std and libc).
+    #[arg(long, value_name = "WHICH", default_value = "added")]
+    pub libraries: String,
+
+    /// Where the window's Export menu writes files (default: current directory).
+    #[arg(long, value_name = "DIR")]
+    pub export_dir: Option<PathBuf>,
+
+    /// Print a text report and exit instead of opening the window.
+    #[arg(long)]
+    pub report: bool,
+
+    /// Poll for file changes instead of using inotify. Chosen automatically
+    /// for Windows drives under /mnt on WSL, where inotify misses changes.
+    #[arg(long)]
+    pub poll: bool,
+
+    /// Command that opens a source location; {file}, {line} and {column} are
+    /// replaced. Default: "code -g {file}:{line}:{column}" when `code` is installed.
+    #[arg(long, value_name = "COMMAND")]
+    pub editor: Option<String>,
+
+    /// Log level: debug, info, warn or error.
+    #[arg(long, default_value = "info")]
+    pub log_level: String,
+
+    /// Also write the log to this file.
+    #[arg(long, value_name = "FILE")]
+    pub log_file: Option<PathBuf>,
+}
+
+pub fn parse() -> Args {
+    Args::parse()
+}

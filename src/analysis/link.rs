@@ -1,0 +1,885 @@
+//! Merges the facts of all translation units into one `model::Program`.
+//!
+//! Linking runs in two halves around the points-to solver:
+//!
+//! 1. [`prepare`] merges declarations of the same function, assigns every
+//!    function to a module (its directory) and a visibility, and translates
+//!    value flows and indirect calls into a [`points_to::Problem`].
+//! 2. [`assemble`] reads the solver's answer and produces the program: call
+//!    edges (including one edge per possible target of every indirect call),
+//!    slots with the functions they may hold, and the flows between them.
+//!
+//! Module rule: a C++ function belongs to the directory of the file that
+//! defines it. If the project keeps headers and sources in parallel
+//! `include/` and `src/` trees, that first directory level is dropped so
+//! `include/net` and `src/net` form one module. Rust files bring their module
+//! path along (`graph/layout` for `src/graph/layout.rs`).
+//!
+//! Visibility rule: a function is part of its module's public interface when
+//! it is declared in its interface (a C++ header; for Rust, visible outside
+//! its module), has external linkage, is not in a `detail`-style namespace
+//! and, for members, is public.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+use super::facts::{
+    Access, CallFact, Callee, FnFact, FnKind, IndirectKind, Loc, SlotKindFact, TuFacts, Val,
+};
+use super::points_to::{Dispatch, Node, Operand, Problem, Solution, Value};
+use crate::model::{
+    Call, CallKind, Diagnostic, Flow, FlowSource, Function, FunctionId, FunctionKind, IndirectSite,
+    LibraryCall, Location, Module, Program, Slot, SlotKind, Stats, Visibility,
+};
+
+/// Everything known after merging, plus the points-to problem to solve.
+pub struct Linked {
+    pub problem: Problem,
+    libraries: Vec<String>,
+    library_calls: Vec<LibraryCall>,
+    modules: Vec<Module>,
+    functions: Vec<Function>,
+    calls: Vec<Call>,
+    nodes: Vec<String>,
+    node_names: HashMap<String, (String, SlotKind, Option<Location>, Option<FunctionId>)>,
+    flow_sites: HashMap<(Node, Node), Location>,
+    seed_sites: HashMap<(Node, Value), Location>,
+    sites: Vec<PendingSite>,
+    diagnostics: Vec<Diagnostic>,
+    stats: Stats,
+}
+
+struct PendingSite {
+    caller: FunctionId,
+    node: Node,
+    dispatch: usize,
+    kind: CallKind,
+    site: Location,
+    text: String,
+}
+
+pub fn prepare(root: &Path, units: &[&TuFacts]) -> Linked {
+    let mut builder = Builder::default();
+    builder.module_map = ModuleMap::new(
+        units.iter().flat_map(|u| u.files.iter()),
+        units.iter().flat_map(|u| u.module_of_file.iter().cloned()),
+    );
+    builder.modules = builder
+        .module_map
+        .modules(units.iter().flat_map(|u| u.files.iter()));
+    builder.merge_functions(units);
+    builder.collect_slot_names(units);
+    builder.overrides = overriders(units, &builder.function_ids);
+    for (&base, overriders) in &builder.overrides {
+        builder.functions[base].overridden_by = overriders.clone();
+    }
+    builder.site_keys = site_keys(units);
+    builder.out_parameters = units
+        .iter()
+        .flat_map(|u| u.out_parameters.iter().cloned())
+        .collect();
+    for unit in units {
+        builder.flows(unit);
+    }
+    let mut seen_calls = HashSet::new();
+    for unit in units {
+        for call in &unit.calls {
+            if seen_calls.insert((
+                call.caller.clone(),
+                format!("{:?}", call.callee),
+                call.site.clone(),
+            )) {
+                builder.call(call);
+            }
+        }
+    }
+    builder.finish_problem();
+    let (libraries, library_calls) = library_calls(units, &builder.function_ids);
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut seen = HashSet::new();
+    for unit in units {
+        for (loc, message) in &unit.diagnostics {
+            if seen.insert((loc.clone(), message.clone())) {
+                diagnostics.push(Diagnostic {
+                    location: loc.as_ref().map(location),
+                    message: message.clone(),
+                });
+            }
+        }
+    }
+    let stats = Stats {
+        translation_units: units.len(),
+        files: builder.modules.iter().map(|m| m.files.len()).sum(),
+        parse_seconds: units.iter().map(|u| u.parse_seconds).sum(),
+        unresolved_calls: units.iter().map(|u| u.unresolved_calls).sum(),
+    };
+    let _ = root;
+    Linked {
+        problem: builder.problem,
+        libraries,
+        library_calls,
+        modules: builder.modules,
+        functions: builder.functions,
+        calls: builder.calls,
+        nodes: builder.nodes,
+        node_names: builder.node_names,
+        flow_sites: builder.flow_sites,
+        seed_sites: builder.seed_sites,
+        sites: builder.sites,
+        diagnostics,
+        stats,
+    }
+}
+
+pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u64) -> Program {
+    let overridden: HashSet<FunctionId> = linked.problem.expansions.keys().copied().collect();
+    let Linked {
+        problem: _,
+        libraries,
+        library_calls,
+        modules,
+        functions,
+        mut calls,
+        nodes,
+        node_names,
+        flow_sites,
+        seed_sites,
+        sites,
+        diagnostics,
+        stats,
+    } = linked;
+
+    let slots: Vec<Slot> = nodes
+        .iter()
+        .enumerate()
+        .map(|(node, key)| {
+            let (name, kind, location, owner) = node_names
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| (key.clone(), SlotKind::Local, None, None));
+            Slot {
+                key: key.clone(),
+                name,
+                kind,
+                location,
+                owner,
+                targets: solution.values[node].iter().copied().collect(),
+            }
+        })
+        .collect();
+
+    let mut flows: Vec<Flow> = Vec::new();
+    for &(from, to) in &solution.edges {
+        if !solution.values[from].is_empty() {
+            flows.push(Flow {
+                from: FlowSource::Slot(from),
+                to,
+                site: flow_sites.get(&(from, to)).cloned(),
+            });
+        }
+    }
+    let mut seeded = HashSet::new();
+    for (node, value) in seed_sites
+        .keys()
+        .copied()
+        .chain(solution.dispatch_seeds.iter().copied())
+    {
+        if seeded.insert((node, value)) {
+            flows.push(Flow {
+                from: FlowSource::Function(value),
+                to: node,
+                site: seed_sites.get(&(node, value)).cloned(),
+            });
+        }
+    }
+
+    let mut indirect_sites = Vec::new();
+    for site in sites {
+        // A pointer to a pure virtual method dispatches to its overrides only.
+        let targets: Vec<FunctionId> = solution.targets[site.dispatch]
+            .iter()
+            .copied()
+            .filter(|&t| functions[t].has_body || !overridden.contains(&t))
+            .collect();
+        for &target in &targets {
+            calls.push(Call {
+                caller: site.caller,
+                callee: target,
+                kind: site.kind,
+                site: site.site.clone(),
+                via: Some(site.node),
+            });
+        }
+        indirect_sites.push(IndirectSite {
+            caller: site.caller,
+            slot: site.node,
+            kind: site.kind,
+            site: site.site,
+            text: site.text,
+            targets,
+        });
+    }
+    let mut seen = HashSet::new();
+    calls.retain(|c| seen.insert((c.caller, c.callee, c.kind, c.site.clone())));
+    calls.sort_by(|a, b| (a.caller, a.callee, &a.site).cmp(&(b.caller, b.callee, &b.site)));
+    indirect_sites.sort_by(|a, b| a.site.cmp(&b.site));
+
+    Program {
+        generation,
+        root: root.to_path_buf(),
+        modules,
+        functions,
+        calls,
+        slots,
+        flows,
+        indirect_sites,
+        libraries,
+        library_calls,
+        diagnostics,
+        stats,
+    }
+}
+
+/// The libraries called, sorted, and one call per (caller, library, function).
+fn library_calls(
+    units: &[&TuFacts],
+    ids: &HashMap<String, FunctionId>,
+) -> (Vec<String>, Vec<LibraryCall>) {
+    let mut seen = HashSet::new();
+    let mut found: Vec<(FunctionId, &str, &str, &Loc)> = Vec::new();
+    for unit in units {
+        for call in &unit.library_calls {
+            let Some(&caller) = ids.get(&call.caller) else {
+                continue;
+            };
+            if seen.insert((caller, call.library.as_str(), call.function.as_str())) {
+                found.push((caller, &call.library, &call.function, &call.site));
+            }
+        }
+    }
+    let libraries: Vec<String> = found
+        .iter()
+        .map(|(_, library, _, _)| library.to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut calls: Vec<LibraryCall> = found
+        .into_iter()
+        .map(|(caller, library, function, site)| LibraryCall {
+            caller,
+            library: libraries
+                .binary_search_by(|l| l.as_str().cmp(library))
+                .unwrap_or(0),
+            function: function.to_string(),
+            site: location(site),
+        })
+        .collect();
+    calls.sort_by(|a, b| {
+        (a.caller, a.library, &a.function).cmp(&(b.caller, b.library, &b.function))
+    });
+    (libraries, calls)
+}
+
+// ----- modules ---------------------------------------------------------------
+
+/// Maps files to module paths.
+#[derive(Default)]
+struct ModuleMap {
+    /// Headers and sources live in parallel `include/` and `src/` trees.
+    split_layout: bool,
+    /// Files whose module the language decides (Rust).
+    explicit: HashMap<String, String>,
+}
+
+const INCLUDE_DIRS: &[&str] = &["include", "inc"];
+const SOURCE_DIRS: &[&str] = &["src", "source", "sources", "lib"];
+
+impl ModuleMap {
+    fn new<'a>(
+        files: impl Iterator<Item = &'a String>,
+        explicit: impl Iterator<Item = (String, String)>,
+    ) -> Self {
+        let explicit: HashMap<String, String> = explicit.collect();
+        let tops: BTreeSet<&str> = files
+            .filter(|f| !explicit.contains_key(*f))
+            .filter_map(|f| f.split_once('/').map(|(top, _)| top))
+            .collect();
+        let split_layout = tops.iter().any(|t| INCLUDE_DIRS.contains(t))
+            && tops.iter().any(|t| SOURCE_DIRS.contains(t));
+        ModuleMap {
+            split_layout,
+            explicit,
+        }
+    }
+
+    fn module_of(&self, file: &str) -> String {
+        if let Some(module) = self.explicit.get(file) {
+            return module.clone();
+        }
+        let directory = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if self.split_layout
+            && let Some((top, rest)) = directory.split_once('/')
+        {
+            if INCLUDE_DIRS.contains(&top) || SOURCE_DIRS.contains(&top) {
+                return rest.to_string();
+            }
+        } else if self.split_layout
+            && (INCLUDE_DIRS.contains(&directory) || SOURCE_DIRS.contains(&directory))
+        {
+            return String::new();
+        }
+        directory.to_string()
+    }
+
+    fn modules<'a>(&self, files: impl Iterator<Item = &'a String>) -> Vec<Module> {
+        let mut by_path: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for file in files {
+            by_path
+                .entry(self.module_of(file))
+                .or_default()
+                .insert(file.clone());
+        }
+        by_path
+            .into_iter()
+            .map(|(path, files)| Module {
+                path,
+                files: files.into_iter().collect(),
+            })
+            .collect()
+    }
+}
+
+// ----- building --------------------------------------------------------------
+
+#[derive(Default)]
+struct Builder {
+    module_map: ModuleMap,
+    modules: Vec<Module>,
+    functions: Vec<Function>,
+    function_ids: HashMap<String, FunctionId>,
+    /// Transitive overriders per virtual method.
+    overrides: HashMap<FunctionId, Vec<FunctionId>>,
+    calls: Vec<Call>,
+    problem: Problem,
+    nodes: Vec<String>,
+    node_ids: HashMap<String, Node>,
+    node_names: HashMap<String, (String, SlotKind, Option<Location>, Option<FunctionId>)>,
+    declared_slots: HashSet<String>,
+    flow_sites: HashMap<(Node, Node), Location>,
+    seed_sites: HashMap<(Node, Value), Location>,
+    sites: Vec<PendingSite>,
+    /// Stable call-site slot key per (caller, site).
+    site_keys: HashMap<(String, Loc), String>,
+    /// Parameters whose contents flow back to the arguments.
+    out_parameters: HashSet<String>,
+}
+
+impl Builder {
+    fn merge_functions(&mut self, units: &[&TuFacts]) {
+        let mut merged: BTreeMap<&str, Vec<&FnFact>> = BTreeMap::new();
+        for unit in units {
+            for fact in &unit.functions {
+                merged.entry(fact.key.as_str()).or_default().push(fact);
+            }
+        }
+        let mut drafts: Vec<(String, Function, Option<String>)> = Vec::new();
+        for (key, facts) in &merged {
+            let best = facts
+                .iter()
+                .copied()
+                .max_by_key(|f| {
+                    (
+                        f.is_definition,
+                        !f.in_interface,
+                        std::cmp::Reverse(f.loc.clone()),
+                    )
+                })
+                .expect("non-empty");
+            let in_interface = facts.iter().any(|f| f.in_interface);
+            let external = facts.iter().any(|f| f.external_linkage);
+            let detail = facts.iter().any(|f| f.in_detail_namespace);
+            let access = facts
+                .iter()
+                .map(|f| f.access)
+                .find(|a| *a != Access::None)
+                .unwrap_or(Access::None);
+            let public = in_interface
+                && external
+                && !detail
+                && matches!(access, Access::Public | Access::None)
+                && !matches!(best.kind, FnKind::Lambda | FnKind::StaticInit);
+            let module_path = self.module_map.module_of(&best.loc.file);
+            let module = self
+                .modules
+                .iter()
+                .position(|m| m.path == module_path)
+                .unwrap_or(0);
+            let function = Function {
+                key: key.to_string(),
+                name: best.name.clone(),
+                qualified: best.qualified.clone(),
+                signature: best.signature.clone(),
+                kind: function_kind(best.kind),
+                module,
+                location: location(&best.loc),
+                visibility: if public {
+                    Visibility::Public
+                } else {
+                    Visibility::Internal
+                },
+                is_virtual: facts.iter().any(|f| f.is_virtual),
+                has_body: facts.iter().any(|f| f.is_definition),
+                enclosing: None,
+                overridden_by: Vec::new(),
+            };
+            let enclosing = facts.iter().find_map(|f| f.enclosing.clone());
+            drafts.push((module_path, function, enclosing));
+        }
+        drafts.sort_by(|a, b| {
+            (
+                &a.0,
+                &a.1.location.file,
+                a.1.location.line,
+                a.1.location.column,
+                &a.1.key,
+            )
+                .cmp(&(
+                    &b.0,
+                    &b.1.location.file,
+                    b.1.location.line,
+                    b.1.location.column,
+                    &b.1.key,
+                ))
+        });
+        self.function_ids = drafts
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.1.key.clone(), i))
+            .collect();
+        let enclosing: Vec<Option<String>> = drafts.iter().map(|d| d.2.clone()).collect();
+        self.functions = drafts.into_iter().map(|d| d.1).collect();
+        for (function, enclosing) in self.functions.iter_mut().zip(enclosing) {
+            function.enclosing = enclosing.and_then(|k| self.function_ids.get(&k).copied());
+        }
+    }
+
+    fn collect_slot_names(&mut self, units: &[&TuFacts]) {
+        for unit in units {
+            for slot in &unit.slots {
+                if self.node_names.contains_key(&slot.key) {
+                    continue;
+                }
+                let kind = match slot.kind {
+                    SlotKindFact::Global => SlotKind::Global,
+                    SlotKindFact::Local => SlotKind::Local,
+                    SlotKindFact::Parameter => SlotKind::Parameter,
+                    SlotKindFact::Field => SlotKind::Field,
+                };
+                let owner = slot
+                    .owner
+                    .as_ref()
+                    .and_then(|o| self.function_ids.get(o).copied());
+                self.declared_slots.insert(slot.key.clone());
+                self.node_names.insert(
+                    slot.key.clone(),
+                    (slot.name.clone(), kind, Some(location(&slot.loc)), owner),
+                );
+            }
+        }
+    }
+
+    fn node(&mut self, key: &str) -> Node {
+        if let Some(&id) = self.node_ids.get(key) {
+            return id;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(key.to_string());
+        self.node_ids.insert(key.to_string(), id);
+        if !self.node_names.contains_key(key) {
+            let named = self.synthetic_name(key);
+            self.node_names.insert(key.to_string(), named);
+        }
+        id
+    }
+
+    /// Names for slots that have no declaration of their own.
+    fn synthetic_name(
+        &self,
+        key: &str,
+    ) -> (String, SlotKind, Option<Location>, Option<FunctionId>) {
+        let function = |k: &str| self.function_ids.get(k).copied();
+        if let Some(rest) = key.strip_prefix("R|") {
+            let owner = function(rest);
+            let name = owner.map_or_else(
+                || rest.to_string(),
+                |f| format!("return of {}", self.functions[f].qualified),
+            );
+            return (
+                name,
+                SlotKind::Return,
+                owner.map(|f| self.functions[f].location.clone()),
+                owner,
+            );
+        }
+        if let Some(rest) = key.strip_prefix("P|")
+            && let Some((function_key, index)) = rest.rsplit_once('|')
+        {
+            let owner = function(function_key);
+            let name = owner.map_or_else(
+                || format!("parameter {index}"),
+                |f| format!("{}(#{index})", self.functions[f].name),
+            );
+            return (
+                name,
+                SlotKind::Parameter,
+                owner.map(|f| self.functions[f].location.clone()),
+                owner,
+            );
+        }
+        (key.to_string(), SlotKind::Local, None, None)
+    }
+
+    fn function_value(&self, key: &str) -> Option<Value> {
+        self.function_ids.get(key).copied()
+    }
+
+    fn flows(&mut self, unit: &TuFacts) {
+        for flow in &unit.flows {
+            match &flow.src {
+                Val::Func(key) => {
+                    let Some(value) = self.function_value(key) else {
+                        continue;
+                    };
+                    let node = self.node(&flow.dst);
+                    self.problem.seeds.push((node, value));
+                    self.seed_sites
+                        .entry((node, value))
+                        .or_insert_with(|| location(&flow.site));
+                }
+                Val::Slot(key) => {
+                    let from = self.node(key);
+                    let to = self.node(&flow.dst);
+                    self.problem.edges.push((from, to));
+                    self.flow_sites
+                        .entry((from, to))
+                        .or_insert_with(|| location(&flow.site));
+                }
+            }
+        }
+    }
+
+    /// Static flows from call arguments into a known callee's parameters.
+    fn arguments_into(&mut self, callee: FunctionId, args: &[Vec<Val>], site: &Loc) {
+        let callee_key = self.functions[callee].key.clone();
+        for (index, values) in args.iter().enumerate() {
+            let parameter_key = format!("P|{callee_key}|{index}");
+            if values.is_empty() || !self.declared_slots.contains(&parameter_key) {
+                continue;
+            }
+            let parameter = self.node(&parameter_key);
+            for value in values {
+                match value {
+                    Val::Func(key) => {
+                        if let Some(v) = self.function_value(key) {
+                            self.problem.seeds.push((parameter, v));
+                            self.seed_sites
+                                .entry((parameter, v))
+                                .or_insert_with(|| location(site));
+                        }
+                    }
+                    Val::Slot(key) => {
+                        let from = self.node(key);
+                        self.problem.edges.push((from, parameter));
+                        self.flow_sites
+                            .entry((from, parameter))
+                            .or_insert_with(|| location(site));
+                        if self.out_parameters.contains(&parameter_key) {
+                            self.problem.edges.push((parameter, from));
+                            self.flow_sites
+                                .entry((parameter, from))
+                                .or_insert_with(|| location(site));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, call: &CallFact) {
+        let Some(caller) = self.function_ids.get(&call.caller).copied() else {
+            return;
+        };
+        let site = location(&call.site);
+        match &call.callee {
+            Callee::Direct { key, dynamic } => {
+                let Some(callee) = self.function_ids.get(key).copied() else {
+                    return;
+                };
+                let overriders = if *dynamic {
+                    self.overrides.get(&callee).cloned().unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                let virtual_call = *dynamic && self.functions[callee].is_virtual;
+                let kind = if virtual_call {
+                    CallKind::Virtual
+                } else {
+                    CallKind::Direct
+                };
+                if !virtual_call || self.functions[callee].has_body || overriders.is_empty() {
+                    self.calls.push(Call {
+                        caller,
+                        callee,
+                        kind,
+                        site: site.clone(),
+                        via: None,
+                    });
+                }
+                self.arguments_into(callee, &call.args, &call.site);
+                for overrider in overriders.into_iter().filter(|_| virtual_call) {
+                    self.calls.push(Call {
+                        caller,
+                        callee: overrider,
+                        kind,
+                        site: site.clone(),
+                        via: None,
+                    });
+                    self.arguments_into(overrider, &call.args, &call.site);
+                    let from = self.node(&format!("R|{}", self.functions[overrider].key));
+                    let to = self.node(&format!("R|{key}"));
+                    self.problem.edges.push((from, to));
+                }
+            }
+            Callee::Candidates { keys } => {
+                for key in keys {
+                    let Some(callee) = self.function_ids.get(key).copied() else {
+                        continue;
+                    };
+                    self.calls.push(Call {
+                        caller,
+                        callee,
+                        kind: CallKind::Dependent,
+                        site: site.clone(),
+                        via: None,
+                    });
+                    self.arguments_into(callee, &call.args, &call.site);
+                }
+            }
+            Callee::Indirect { through, kind } => {
+                let site_key = self
+                    .site_keys
+                    .get(&(call.caller.clone(), call.site.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| format!("S|{}", call.site.key()));
+                let node = self.node(&site_key);
+                let text = if call.text.is_empty() {
+                    "indirect call".to_string()
+                } else {
+                    call.text.clone()
+                };
+                self.node_names.insert(
+                    site_key,
+                    (
+                        text.clone(),
+                        SlotKind::CallSite,
+                        Some(site.clone()),
+                        Some(caller),
+                    ),
+                );
+                // Must match the key `extract` gives the call's result.
+                let result_key = format!("X|{}", call.site.key());
+                let result = self.node(&result_key);
+                self.node_names.insert(
+                    result_key,
+                    (
+                        format!("result of {text}"),
+                        SlotKind::CallResult,
+                        Some(site.clone()),
+                        Some(caller),
+                    ),
+                );
+                for value in through {
+                    match value {
+                        Val::Func(key) => {
+                            if let Some(v) = self.function_value(key) {
+                                self.problem.seeds.push((node, v));
+                                self.seed_sites
+                                    .entry((node, v))
+                                    .or_insert_with(|| site.clone());
+                            }
+                        }
+                        Val::Slot(key) => {
+                            let from = self.node(key);
+                            self.problem.edges.push((from, node));
+                            self.flow_sites
+                                .entry((from, node))
+                                .or_insert_with(|| site.clone());
+                        }
+                    }
+                }
+                let arguments = call
+                    .args
+                    .iter()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|v| match v {
+                                Val::Func(key) => self.function_value(key).map(Operand::Value),
+                                Val::Slot(key) => Some(Operand::Node(self.node(key))),
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let dispatch = self.problem.dispatches.len();
+                self.problem.dispatches.push(Dispatch {
+                    trigger: node,
+                    arguments,
+                    result: Some(result),
+                    expand: *kind == IndirectKind::MemberPointer,
+                });
+                self.sites.push(PendingSite {
+                    caller,
+                    node,
+                    dispatch,
+                    kind: call_kind(*kind),
+                    site,
+                    text,
+                });
+            }
+        }
+    }
+
+    fn finish_problem(&mut self) {
+        // Parameter and return nodes, so dispatches can reach any target.
+        let keys: Vec<(FunctionId, String)> = self
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.key.clone()))
+            .collect();
+        for (function, key) in keys {
+            for index in 0..32 {
+                let parameter_key = format!("P|{key}|{index}");
+                if !self.declared_slots.contains(&parameter_key) {
+                    break;
+                }
+                let node = self.node(&parameter_key);
+                self.problem.parameters.insert((function, index), node);
+            }
+            if let Some(&node) = self.node_ids.get(&format!("R|{key}")) {
+                self.problem.returns.insert(function, node);
+            }
+        }
+        for (base, overriders) in &self.overrides {
+            self.problem.expansions.insert(*base, overriders.clone());
+        }
+        self.problem.node_count = self.nodes.len();
+    }
+}
+
+/// Keys for indirect call sites that survive edits elsewhere in the file:
+/// caller, call text, and the ordinal among identical calls in that caller.
+fn site_keys(units: &[&TuFacts]) -> HashMap<(String, Loc), String> {
+    let mut groups: BTreeMap<(&str, &str), BTreeSet<&Loc>> = BTreeMap::new();
+    for unit in units {
+        for call in &unit.calls {
+            if matches!(call.callee, Callee::Indirect { .. }) {
+                groups
+                    .entry((call.caller.as_str(), call.text.as_str()))
+                    .or_default()
+                    .insert(&call.site);
+            }
+        }
+    }
+    let mut keys = HashMap::new();
+    for ((caller, text), sites) in groups {
+        for (ordinal, site) in sites.into_iter().enumerate() {
+            keys.insert(
+                (caller.to_string(), site.clone()),
+                format!("S|{caller}|{text}|{ordinal}"),
+            );
+        }
+    }
+    keys
+}
+
+/// Transitive overriders of each virtual method, by function id.
+fn overriders(
+    units: &[&TuFacts],
+    ids: &HashMap<String, FunctionId>,
+) -> HashMap<FunctionId, Vec<FunctionId>> {
+    let mut direct: HashMap<FunctionId, BTreeSet<FunctionId>> = HashMap::new();
+    for unit in units {
+        for (overrider, base) in &unit.overrides {
+            if let (Some(&o), Some(&b)) = (ids.get(overrider), ids.get(base)) {
+                direct.entry(b).or_default().insert(o);
+            }
+        }
+    }
+    let mut result = HashMap::new();
+    for &base in direct.keys() {
+        let mut all = BTreeSet::new();
+        let mut stack: Vec<FunctionId> = direct[&base].iter().copied().collect();
+        while let Some(next) = stack.pop() {
+            if all.insert(next) {
+                stack.extend(direct.get(&next).into_iter().flatten().copied());
+            }
+        }
+        result.insert(base, all.into_iter().collect());
+    }
+    result
+}
+
+fn location(loc: &Loc) -> Location {
+    Location {
+        file: loc.file.clone(),
+        line: loc.line,
+        column: loc.column,
+    }
+}
+
+fn function_kind(kind: FnKind) -> FunctionKind {
+    match kind {
+        FnKind::Free => FunctionKind::Free,
+        FnKind::Method => FunctionKind::Method,
+        FnKind::StaticMethod => FunctionKind::StaticMethod,
+        FnKind::Constructor => FunctionKind::Constructor,
+        FnKind::Destructor => FunctionKind::Destructor,
+        FnKind::Lambda => FunctionKind::Lambda,
+        FnKind::StaticInit => FunctionKind::StaticInit,
+    }
+}
+
+fn call_kind(kind: IndirectKind) -> CallKind {
+    match kind {
+        IndirectKind::FunctionPointer => CallKind::FunctionPointer,
+        IndirectKind::MemberPointer => CallKind::MemberPointer,
+        IndirectKind::Callable => CallKind::Callable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_paths_follow_directories() {
+        let files = [
+            "core/a.cpp".to_string(),
+            "util/math/b.hpp".to_string(),
+            "main.cpp".to_string(),
+        ];
+        let map = ModuleMap::new(files.iter(), std::iter::empty());
+        assert_eq!(map.module_of("core/a.cpp"), "core");
+        assert_eq!(map.module_of("util/math/b.hpp"), "util/math");
+        assert_eq!(map.module_of("main.cpp"), "");
+    }
+
+    #[test]
+    fn include_and_src_trees_merge() {
+        let files = ["include/net/a.hpp".to_string(), "src/net/a.cpp".to_string()];
+        let map = ModuleMap::new(files.iter(), std::iter::empty());
+        assert_eq!(map.module_of("include/net/a.hpp"), "net");
+        assert_eq!(map.module_of("src/net/a.cpp"), "net");
+    }
+}

@@ -1,0 +1,370 @@
+//! The analysis: turns a C++ and/or Rust project into a `model::Program`.
+//!
+//! Module group:
+//! - `project`   finds C++ translation units (with their compiler arguments)
+//!   and the Cargo manifest
+//! - `extract`   parses one C++ translation unit with libclang into raw facts
+//! - `rust`      loads the Cargo workspace with rust-analyzer into raw facts
+//! - `facts`     the raw-fact vocabulary shared by the modules above/below
+//! - `points_to` a generic solver for "which functions can reach which slot"
+//! - `link`      merges all facts into a program around the solver
+//!
+//! This file only sequences them. It keeps the facts of every translation
+//! unit (and of the Rust workspace), so after a file change only the affected
+//! units are parsed again; linking and solving always run over the whole
+//! program (they are cheap).
+//!
+//! Entry points: [`analyze_once`] for one-shot use and [`spawn`] for the
+//! long-running analysis thread fed by file-change batches.
+
+mod extract;
+mod facts;
+mod link;
+mod points_to;
+mod project;
+mod rust;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, Sender};
+
+use crate::model::{AnalysisEvent, Program};
+use crate::{error, info};
+use extract::Extractor;
+use facts::{TuFacts, TuSpec};
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub root: PathBuf,
+    /// Explicit `compile_commands.json`; found automatically when `None`.
+    pub compile_commands: Option<PathBuf>,
+    /// Extra arguments for every translation unit (e.g. `-DNDEBUG`).
+    pub extra_args: Vec<String>,
+    /// Directory names to skip when scanning for sources.
+    pub exclude: Vec<String>,
+}
+
+/// Whether a changed file can affect the analysis.
+pub fn is_relevant_file(path: &Path) -> bool {
+    project::is_relevant(path)
+}
+
+/// Analyses the project once.
+pub fn analyze_once(settings: &Settings) -> Result<Program, String> {
+    extract::with_extractor(|extractor| Session::new(settings.clone()).refresh(extractor, None))
+}
+
+/// Starts the analysis thread. It analyses the project immediately, then
+/// again for every batch of changed files received on `changes`.
+pub fn spawn(
+    settings: Settings,
+    changes: Receiver<Vec<PathBuf>>,
+    events: Sender<AnalysisEvent>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("analysis".into())
+        .spawn(move || {
+            extract::with_extractor(|extractor| {
+                let mut session = Session::new(settings);
+                let _ = events.send(AnalysisEvent::Started {
+                    reason: "initial analysis".into(),
+                });
+                publish(&events, session.refresh(extractor, None));
+                while let Ok(batch) = changes.recv() {
+                    let mut changed: BTreeSet<PathBuf> = batch.into_iter().collect();
+                    while let Ok(more) = changes.try_recv() {
+                        changed.extend(more);
+                    }
+                    let reason = describe_change(&changed);
+                    info!("re-analysing: {reason}");
+                    let _ = events.send(AnalysisEvent::Started { reason });
+                    publish(&events, session.refresh(extractor, Some(&changed)));
+                }
+            });
+        })
+        .expect("spawn analysis thread")
+}
+
+fn publish(events: &Sender<AnalysisEvent>, result: Result<Program, String>) {
+    let event = match result {
+        Ok(program) => AnalysisEvent::Finished(Arc::new(program)),
+        Err(message) => {
+            error!("{message}");
+            AnalysisEvent::Failed(message)
+        }
+    };
+    let _ = events.send(event);
+}
+
+fn describe_change(changed: &BTreeSet<PathBuf>) -> String {
+    let names: Vec<String> = changed
+        .iter()
+        .take(3)
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .collect();
+    let more = changed.len().saturating_sub(names.len());
+    if more > 0 {
+        format!("{} and {more} more changed", names.join(", "))
+    } else {
+        format!("{} changed", names.join(", "))
+    }
+}
+
+/// Analysis state that survives between runs: facts per translation unit,
+/// and of the Rust workspace.
+struct Session {
+    settings: Settings,
+    cache: BTreeMap<PathBuf, (TuSpec, TuFacts)>,
+    /// The loaded Rust workspace (if it loaded) and its latest facts.
+    rust: Option<(Option<rust::Workspace>, TuFacts)>,
+    generation: u64,
+}
+
+impl Session {
+    fn new(settings: Settings) -> Self {
+        Session {
+            settings,
+            cache: BTreeMap::new(),
+            rust: None,
+            generation: 0,
+        }
+    }
+
+    /// Re-analyses the project. With `changed == None` every unit is parsed;
+    /// otherwise only units that are new, have new arguments, or saw one of
+    /// the changed files.
+    fn refresh(
+        &mut self,
+        extractor: &mut Extractor<'_>,
+        changed: Option<&BTreeSet<PathBuf>>,
+    ) -> Result<Program, String> {
+        let started = Instant::now();
+        let s = &self.settings;
+        let project = project::discover(
+            &s.root,
+            s.compile_commands.as_deref(),
+            &s.extra_args,
+            &s.exclude,
+        )?;
+        if project.units.is_empty() && project.cargo_manifest.is_none() {
+            return Err(format!(
+                "no C++ source files and no Cargo.toml found under {}",
+                project.root.display()
+            ));
+        }
+        let mut units = project.units.clone();
+        if let Err(reason) = extractor.check()
+            && !units.is_empty()
+        {
+            if project.cargo_manifest.is_none() {
+                return Err(reason);
+            }
+            crate::warn!("{reason}; analysing only the Rust part");
+            units.clear();
+        }
+        if let Some(db) = &project.database {
+            info!("using compilation database {}", db.display());
+        }
+        let changed_files: HashSet<String> = changed
+            .into_iter()
+            .flatten()
+            .filter_map(|p| relative_to(&project.root, p))
+            .collect();
+
+        self.cache
+            .retain(|file, _| units.iter().any(|u| &u.file == file));
+        let mut parsed = 0;
+        for spec in &units {
+            let stale = match (self.cache.get(&spec.file), changed) {
+                (None, _) | (_, None) => true,
+                (Some((old_spec, facts)), Some(_)) => {
+                    old_spec != spec || facts.files.iter().any(|f| changed_files.contains(f))
+                }
+            };
+            if !stale {
+                continue;
+            }
+            let facts = extractor.extract(&project.root, spec, &project.packages);
+            crate::debug!(
+                "{}: {} functions, {} calls, {} flows in {:.2}s",
+                spec.file.display(),
+                facts.functions.len(),
+                facts.calls.len(),
+                facts.flows.len(),
+                facts.parse_seconds
+            );
+            self.cache.insert(spec.file.clone(), (spec.clone(), facts));
+            parsed += 1;
+        }
+
+        let rust_stale = match (&self.rust, changed) {
+            _ if project.cargo_manifest.is_none() => {
+                self.rust = None;
+                false
+            }
+            (None, _) | (_, None) => true,
+            (Some((_, facts)), Some(_)) => facts.files.iter().any(|f| changed_files.contains(f)),
+        };
+        if rust_stale {
+            let changed_paths: Vec<PathBuf> = changed.into_iter().flatten().cloned().collect();
+            let mut workspace = match self.rust.take() {
+                Some((Some(mut w), _)) if changed.is_some() => {
+                    if w.update(&changed_paths) {
+                        Ok(w)
+                    } else {
+                        drop(w);
+                        rust::Workspace::load(&project.root)
+                    }
+                }
+                _ => rust::Workspace::load(&project.root),
+            };
+            let facts = match &mut workspace {
+                Ok(w) => w.facts(),
+                Err(message) => TuFacts {
+                    files: vec!["Cargo.toml".to_string()],
+                    diagnostics: vec![(None, message.clone())],
+                    ..TuFacts::default()
+                },
+            };
+            info!(
+                "Rust workspace: {} files, {} functions, {} calls ({} unresolved), {} flows in {:.2}s",
+                facts.files.len(),
+                facts.functions.len(),
+                facts.calls.len(),
+                facts.unresolved_calls,
+                facts.flows.len(),
+                facts.parse_seconds
+            );
+            self.rust = Some((workspace.ok(), facts));
+            parsed += 1;
+        }
+
+        self.generation += 1;
+        let mut all_units: Vec<&TuFacts> = self.cache.values().map(|(_, facts)| facts).collect();
+        all_units.extend(self.rust.as_ref().map(|(_, facts)| facts));
+        let units = all_units;
+        let linked = link::prepare(&project.root, &units);
+        let solution = points_to::solve(&linked.problem);
+        let program = link::assemble(linked, &solution, &project.root, self.generation);
+        info!(
+            "generation {}: parsed {parsed}/{} units, {} modules, {} functions, {} calls, {} indirect sites ({:.2}s)",
+            program.generation,
+            project.units.len(),
+            program.modules.len(),
+            program.functions.len(),
+            program.calls.len(),
+            program.indirect_sites.len(),
+            started.elapsed().as_secs_f64()
+        );
+        Ok(program)
+    }
+}
+
+/// `path` relative to `root`, `/`-separated; works for deleted files too.
+fn relative_to(root: &Path, path: &Path) -> Option<String> {
+    let canonical = path.canonicalize().ok().or_else(|| {
+        let parent = path.parent()?.canonicalize().ok()?;
+        Some(parent.join(path.file_name()?))
+    })?;
+    let relative = canonical.strip_prefix(root).ok()?;
+    Some(
+        relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model;
+
+    /// Targets of every indirect call site of the Rust sample, by call text.
+    fn rust_sample() -> (Program, BTreeMap<String, BTreeSet<String>>) {
+        let settings = Settings {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/kiln"),
+            compile_commands: None,
+            extra_args: Vec::new(),
+            exclude: Vec::new(),
+        };
+        let program = analyze_once(&settings).expect("the sample analyses");
+        let mut sites = BTreeMap::new();
+        for site in &program.indirect_sites {
+            let targets = site
+                .targets
+                .iter()
+                .map(|&t| program.functions[t].name.clone())
+                .collect();
+            sites.insert(site.text.clone(), targets);
+        }
+        (program, sites)
+    }
+
+    #[test]
+    fn rust_function_values_reach_their_call_sites() {
+        let (_, sites) = rust_sample();
+        let expect = |text: &str, names: &[&str]| {
+            let found = sites
+                .get(text)
+                .unwrap_or_else(|| panic!("no site {text}: {sites:?}"));
+            for name in names {
+                assert!(found.contains(*name), "{text} misses {name}: {found:?}");
+            }
+            assert_eq!(found.len(), names.len(), "{text}: {found:?}");
+        };
+        expect("handler(event)", &["λ", "report_done"]);
+        expect("(step.action)(ctx)", &["steps::prepare", "steps::clean"]);
+        expect("hook(\"start\")", &["jobs::audit", "builtin::announce"]);
+        expect(
+            "jobs::pick(\"clean\")(&mut ctx)",
+            &["steps::prepare", "steps::clean"],
+        );
+        expect("f(x)", &["λ", "math::negate"]);
+        expect("(self.attempt)()", &["λ"]);
+        expect("next()", &["λ"]);
+    }
+
+    #[test]
+    fn rust_dispatch_and_modules() {
+        let (program, _) = rust_sample();
+        let calls = |caller: &str, kind: model::CallKind| -> BTreeSet<String> {
+            program
+                .calls
+                .iter()
+                .filter(|c| program.functions[c.caller].name == caller && c.kind == kind)
+                .map(|c| program.functions[c.callee].name.clone())
+                .collect()
+        };
+        let virtual_calls = calls("main", model::CallKind::Virtual);
+        for name in ["Compile::run", "Test::run", "Package::run"] {
+            assert!(virtual_calls.contains(name), "{virtual_calls:?}");
+        }
+        let generic = calls("jobs::run_all", model::CallKind::Dependent);
+        for name in ["Compile::run", "Package::describe", "Job::describe"] {
+            assert!(generic.contains(name), "{generic:?}");
+        }
+        let modules: Vec<&str> = program.modules.iter().map(|m| m.path.as_str()).collect();
+        assert!(
+            modules.contains(&"jobs/builtin") && modules.contains(&"util/math"),
+            "{modules:?}"
+        );
+        assert!(
+            !program
+                .functions
+                .iter()
+                .any(|f| f.name.contains("compiles")),
+            "#[cfg(test)] code is left out"
+        );
+        let logging = calls("main", model::CallKind::Direct);
+        assert!(
+            logging.contains("log::write"),
+            "calls inside macros count: {logging:?}"
+        );
+    }
+}

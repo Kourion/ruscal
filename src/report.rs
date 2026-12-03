@@ -1,0 +1,203 @@
+//! Renders a `model::Program` as a plain-text report (used by `--report`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use crate::model::{CallKind, FlowSource, FunctionId, Program, Visibility};
+
+pub fn render(program: &Program) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "callscope report: {} (generation {})",
+        program.root.display(),
+        program.generation
+    );
+    let _ = writeln!(
+        out,
+        "  {} translation units ({} files, {:.1}s of parsing), {} modules, {} functions, {} call edges, {} indirect call sites, {} unresolved calls\n",
+        program.stats.translation_units,
+        program.stats.files,
+        program.stats.parse_seconds,
+        program.modules.len(),
+        program.functions.len(),
+        program.calls.len(),
+        program.indirect_sites.len(),
+        program.stats.unresolved_calls
+    );
+    modules(program, &mut out);
+    dependencies(program, &mut out);
+    libraries(program, &mut out);
+    indirect_sites(program, &mut out);
+    functions(program, &mut out);
+    if !program.diagnostics.is_empty() {
+        let _ = writeln!(out, "DIAGNOSTICS");
+        for d in &program.diagnostics {
+            let at = d.location.as_ref().map(|l| l.short()).unwrap_or_default();
+            let _ = writeln!(out, "  {at} {}", d.message);
+        }
+    }
+    out
+}
+
+fn modules(program: &Program, out: &mut String) {
+    let _ = writeln!(out, "MODULES (public / internal functions)");
+    for (id, module) in program.modules.iter().enumerate() {
+        let public = program
+            .functions
+            .iter()
+            .filter(|f| f.module == id && f.visibility == Visibility::Public)
+            .count();
+        let internal = program
+            .functions
+            .iter()
+            .filter(|f| f.module == id && f.visibility == Visibility::Internal)
+            .count();
+        let _ = writeln!(
+            out,
+            "  {:<14} {public:>3} / {internal:<3} {}",
+            module.display_name(),
+            module.files.join(" ")
+        );
+    }
+    out.push('\n');
+}
+
+fn dependencies(program: &Program, out: &mut String) {
+    let _ = writeln!(
+        out,
+        "MODULE DEPENDENCIES (caller -> callee: call edges by kind)"
+    );
+    let mut edges: BTreeMap<(String, String), BTreeMap<CallKind, usize>> = BTreeMap::new();
+    for call in &program.calls {
+        let from = program.functions[call.caller].module;
+        let to = program.functions[call.callee].module;
+        if from != to {
+            let key = (
+                program.modules[from].display_name().to_string(),
+                program.modules[to].display_name().to_string(),
+            );
+            *edges.entry(key).or_default().entry(call.kind).or_default() += 1;
+        }
+    }
+    for ((from, to), kinds) in edges {
+        let kinds: Vec<String> = kinds
+            .iter()
+            .map(|(k, n)| format!("{} {n}", k.label()))
+            .collect();
+        let _ = writeln!(out, "  {from:>10} -> {to:<10} {}", kinds.join(", "));
+    }
+    out.push('\n');
+}
+
+fn libraries(program: &Program, out: &mut String) {
+    let _ = writeln!(
+        out,
+        "LIBRARIES (module -> library: distinct library functions called)"
+    );
+    let mut uses: BTreeMap<(String, &str), BTreeSet<&str>> = BTreeMap::new();
+    for call in &program.library_calls {
+        let module = program.functions[call.caller].module;
+        let key = (
+            program.modules[module].display_name().to_string(),
+            program.libraries[call.library].as_str(),
+        );
+        uses.entry(key).or_default().insert(call.function.as_str());
+    }
+    let mut current = String::new();
+    for ((module, library), functions) in uses {
+        if module != current {
+            let _ = write!(
+                out,
+                "{}  {module:>10} ->",
+                if current.is_empty() { "" } else { "\n" }
+            );
+            current = module;
+        }
+        let _ = write!(out, " {library} {}", functions.len());
+    }
+    out.push_str("\n\n");
+}
+
+fn indirect_sites(program: &Program, out: &mut String) {
+    let _ = writeln!(out, "INDIRECT CALL SITES");
+    for site in &program.indirect_sites {
+        let _ = writeln!(
+            out,
+            "  {:<28} {:<40} {}, in {}",
+            site.site.short(),
+            site.text,
+            site.kind.label(),
+            program.functions[site.caller].qualified
+        );
+        if site.targets.is_empty() {
+            let _ = writeln!(out, "      -> (no target found)");
+        }
+        for &target in &site.targets {
+            let _ = writeln!(
+                out,
+                "      -> {:<40} {}",
+                program.functions[target].qualified,
+                taken_at(program, target)
+            );
+        }
+    }
+    out.push('\n');
+}
+
+fn functions(program: &Program, out: &mut String) {
+    let _ = writeln!(out, "FUNCTIONS BY MODULE (+ public, - internal)");
+    for (module_id, module) in program.modules.iter().enumerate() {
+        let _ = writeln!(out, "  [{}]", module.display_name());
+        for (id, function) in program
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.module == module_id)
+        {
+            let mark = if function.visibility == Visibility::Public {
+                '+'
+            } else {
+                '-'
+            };
+            let _ = writeln!(
+                out,
+                "    {mark} {:<44} {}",
+                function.qualified,
+                function.location.short()
+            );
+            for call in program.calls.iter().filter(|c| c.caller == id) {
+                let callee = &program.functions[call.callee];
+                let elsewhere = if callee.module != module_id {
+                    format!("  [{}]", program.modules[callee.module].display_name())
+                } else {
+                    String::new()
+                };
+                let kind = if call.kind == CallKind::Direct {
+                    String::new()
+                } else {
+                    format!("  ({})", call.kind.label())
+                };
+                let _ = writeln!(out, "        -> {}{elsewhere}{kind}", callee.qualified);
+            }
+        }
+    }
+    out.push('\n');
+}
+
+/// Where a function's address is taken, for the indirect-site listing.
+fn taken_at(program: &Program, function: FunctionId) -> String {
+    let mut sites: Vec<String> = program
+        .flows
+        .iter()
+        .filter(|f| f.from == FlowSource::Function(function))
+        .filter_map(|f| f.site.as_ref().map(|s| s.short()))
+        .collect();
+    sites.sort();
+    sites.dedup();
+    if sites.is_empty() {
+        String::new()
+    } else {
+        format!("(taken at {})", sites.join(", "))
+    }
+}

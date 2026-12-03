@@ -1,0 +1,1712 @@
+callscope report: . (generation 1)
+  1 translation units (30 files, 15.7s of parsing), 29 modules, 416 functions, 1118 call edges, 10 indirect call sites, 1 unresolved calls
+
+MODULES (public / internal functions)
+  (root)           0 / 7   Cargo.toml src/main.rs
+  analysis         3 / 7   src/analysis/mod.rs
+  analysis/extract   4 / 60  src/analysis/extract.rs
+  analysis/facts   2 / 0   src/analysis/facts.rs
+  analysis/link    2 / 19  src/analysis/link.rs
+  analysis/points_to   1 / 5   src/analysis/points_to.rs
+  analysis/project   4 / 9   src/analysis/project.rs
+  analysis/rust    3 / 49  src/analysis/rust.rs
+  cli              1 / 0   src/cli.rs
+  export           2 / 3   src/export/mod.rs
+  export/drawio    1 / 9   src/export/drawio.rs
+  export/png       1 / 4   src/export/png.rs
+  export/svg       1 / 5   src/export/svg.rs
+  graph            2 / 9   src/graph/mod.rs
+  graph/labels     2 / 6   src/graph/labels.rs
+  graph/layout     3 / 42  src/graph/layout.rs
+  graph/views      2 / 58  src/graph/views.rs
+  launcher         2 / 2   src/launcher.rs
+  logging          6 / 1   src/logging.rs
+  model            7 / 0   src/model.rs
+  palette          5 / 0   src/palette.rs
+  report           1 / 6   src/report.rs
+  scene            8 / 0   src/scene.rs
+  ui               3 / 6   src/ui/mod.rs
+  ui/canvas        3 / 20  src/ui/canvas.rs
+  ui/intent        0 / 0   src/ui/intent.rs
+  ui/shell         4 / 5   src/ui/shell.rs
+  ui/theme         6 / 1   src/ui/theme.rs
+  watcher          1 / 3   src/watcher.rs
+
+MODULE DEPENDENCIES (caller -> callee: call edges by kind)
+      (root) -> analysis   direct 3
+      (root) -> cli        direct 1
+      (root) -> export     direct 3
+      (root) -> graph      direct 2
+      (root) -> launcher   direct 2
+      (root) -> logging    direct 3
+      (root) -> report     direct 1
+      (root) -> scene      direct 4
+      (root) -> ui         direct 1, callable object 1
+      (root) -> watcher    direct 1
+    analysis -> analysis/extract direct 4
+    analysis -> analysis/link direct 2
+    analysis -> analysis/points_to direct 1
+    analysis -> analysis/project direct 2
+    analysis -> analysis/rust direct 4
+    analysis -> logging    direct 3
+  analysis/extract -> analysis   callable object 4
+  analysis/extract -> analysis/facts direct 2
+  analysis/link -> analysis/facts direct 2
+  analysis/project -> analysis/facts direct 1
+  analysis/rust -> analysis/facts direct 1
+      export -> export/drawio direct 1
+      export -> export/png direct 1
+      export -> export/svg direct 2
+      export -> scene      direct 1
+  export/drawio -> export     direct 12
+  export/drawio -> palette    direct 19
+  export/drawio -> scene      direct 3
+  export/svg -> export     direct 13
+  export/svg -> palette    direct 25
+  export/svg -> scene      direct 2
+       graph -> (root)     callable object 1
+       graph -> graph/labels direct 2
+       graph -> graph/layout direct 3
+       graph -> graph/views direct 3
+       graph -> logging    direct 2
+       graph -> scene      direct 2
+  graph/views -> model      direct 37
+      report -> model      direct 13
+          ui -> (root)     callable object 2
+          ui -> logging    direct 1
+          ui -> ui/canvas  direct 4
+          ui -> ui/shell   direct 4
+          ui -> ui/theme   direct 1
+   ui/canvas -> scene      direct 3
+   ui/canvas -> ui/theme   direct 5
+    ui/shell -> logging    direct 2
+    ui/shell -> scene      direct 2
+    ui/shell -> ui/theme   direct 5
+    ui/theme -> palette    direct 4
+     watcher -> (root)     callable object 1
+     watcher -> logging    direct 2
+
+LIBRARIES (module -> library: distinct library functions called)
+      (root) -> crossbeam_channel 2 std 35
+    analysis -> crossbeam_channel 3 std 61
+  analysis/extract -> clang 47 std 118
+  analysis/facts -> std 7
+  analysis/link -> std 80
+  analysis/points_to -> std 27
+  analysis/project -> serde_json 3 shlex 1 std 74
+  analysis/rust -> ra_ap_hir 64 ra_ap_ide_db 1 ra_ap_load_cargo 1 ra_ap_paths 2 ra_ap_project_model 5 ra_ap_syntax 105 ra_ap_vfs 4 std 104
+      export -> std 23
+  export/drawio -> std 32
+  export/png -> resvg 15 std 26
+  export/svg -> std 19
+       graph -> crossbeam_channel 6 std 51
+  graph/labels -> std 30
+  graph/layout -> std 84
+  graph/views -> std 86
+    launcher -> shlex 1 std 29
+     logging -> std 33
+       model -> std 5
+     palette -> std 2
+      report -> std 31
+       scene -> std 9
+          ui -> crossbeam_channel 2 eframe 28 std 31
+   ui/canvas -> eframe 64 std 48
+    ui/shell -> eframe 53 std 34
+    ui/theme -> eframe 7 std 8
+     watcher -> crossbeam_channel 4 notify 5 std 32
+
+INDIRECT CALL SITES
+  src/analysis/extract.rs:51   body(&mut Extractor { index: Ok(index) }) callable object, in analysis::extract::with_extractor
+      -> λ@mod.rs:58                              (taken at src/analysis/mod.rs:58)
+      -> λ@mod.rs:71                              (taken at src/analysis/mod.rs:71)
+  src/analysis/extract.rs:53   body(&mut Extractor { index: Err(format!("cannot load libclang: {e}")), }) callable object, in analysis::extract::with_extractor
+      -> λ@mod.rs:58                              (taken at src/analysis/mod.rs:58)
+      -> λ@mod.rs:71                              (taken at src/analysis/mod.rs:71)
+  src/graph/mod.rs:73          notify()                                 callable object, in graph::send
+      -> λ@main.rs:108                            (taken at src/main.rs:108)
+  src/graph/views.rs:468       make()                                   callable object, in graph::views::Builder::node
+      -> λ@views.rs:545                           (taken at src/graph/views.rs:545)
+      -> λ@views.rs:658                           (taken at src/graph/views.rs:658)
+      -> λ@views.rs:701                           (taken at src/graph/views.rs:701)
+      -> λ@views.rs:733                           (taken at src/graph/views.rs:733)
+      -> λ@views.rs:816                           (taken at src/graph/views.rs:816)
+      -> λ@views.rs:851                           (taken at src/graph/views.rs:851)
+  src/graph/views.rs:1130      other(call)                              callable object, in λ@views.rs:1122
+      -> λ@views.rs:1153                          (taken at src/graph/views.rs:1153)
+      -> λ@views.rs:1156                          (taken at src/graph/views.rs:1156)
+  src/main.rs:110              wake()                                   callable object, in λ@main.rs:108
+      -> λ@mod.rs:70                              (taken at src/ui/mod.rs:70)
+  src/ui/mod.rs:64             eframe::run_native( "callscope", options, Box::new(move |creation| { theme::app… callable object, in ui::run
+      -> λ@mod.rs:67                              (taken at src/ui/mod.rs:64)
+  src/ui/mod.rs:162            open(&source)                            callable object, in ui::App::apply
+      -> λ@main.rs:115                            (taken at src/main.rs:114)
+  src/ui/mod.rs:174            (self.export)(&self.scene, format)       callable object, in ui::App::apply
+      -> λ@main.rs:125                            (taken at src/main.rs:124)
+  src/watcher.rs:98            is_relevant(p)                           callable object, in watcher::debounce
+      -> λ@main.rs:78                             (taken at src/main.rs:78)
+
+FUNCTIONS BY MODULE (+ public, - internal)
+  [(root)]
+    - main                                         src/main.rs:35
+        -> view_options
+        -> one_shot
+        -> analysis::spawn  [analysis]
+        -> cli::parse  [cli]
+        -> graph::spawn  [graph]
+        -> launcher::from_template  [launcher]
+        -> logging::Level::parse  [logging]
+        -> logging::init  [logging]
+        -> logging::write  [logging]
+        -> scene::ViewRequest::parse  [scene]
+        -> ui::run  [ui]
+        -> watcher::spawn  [watcher]
+    - λ@main.rs:78                                 src/main.rs:78
+        -> analysis::is_relevant_file  [analysis]
+    - λ@main.rs:108                                src/main.rs:108
+        -> λ@mod.rs:70  [ui]  (callable object)
+    - λ@main.rs:115                                src/main.rs:115
+        -> launcher::Launcher::open  [launcher]
+    - λ@main.rs:125                                src/main.rs:125
+        -> export::write  [export]
+        -> export::file_name  [export]
+    - view_options                                 src/main.rs:146
+        -> scene::LibraryTags::parse  [scene]
+    - one_shot                                     src/main.rs:167
+        -> analysis::analyze_once  [analysis]
+        -> export::write  [export]
+        -> graph::compose  [graph]
+        -> report::render  [report]
+        -> scene::ViewRequest::parse  [scene]
+        -> scene::ExportFormat::for_path  [scene]
+  [analysis]
+    + analysis::is_relevant_file                   src/analysis/mod.rs:52
+        -> analysis::project::is_relevant  [analysis/project]
+    + analysis::analyze_once                       src/analysis/mod.rs:57
+        -> analysis::extract::with_extractor  [analysis/extract]
+    - λ@mod.rs:58                                  src/analysis/mod.rs:58
+        -> analysis::Session::new
+        -> analysis::Session::refresh
+    + analysis::spawn                              src/analysis/mod.rs:63
+        -> analysis::extract::with_extractor  [analysis/extract]
+    - λ@mod.rs:71                                  src/analysis/mod.rs:71
+        -> analysis::publish
+        -> analysis::publish
+        -> analysis::describe_change
+        -> analysis::Session::new
+        -> analysis::Session::refresh
+        -> analysis::Session::refresh
+        -> logging::write  [logging]
+    - analysis::publish                            src/analysis/mod.rs:92
+        -> logging::write  [logging]
+    - analysis::describe_change                    src/analysis/mod.rs:103
+    - analysis::Session::new                       src/analysis/mod.rs:128
+    - analysis::Session::refresh                   src/analysis/mod.rs:140
+        -> analysis::relative_to
+        -> analysis::extract::Extractor::check  [analysis/extract]
+        -> analysis::extract::Extractor::extract  [analysis/extract]
+        -> analysis::link::prepare  [analysis/link]
+        -> analysis::link::assemble  [analysis/link]
+        -> analysis::points_to::solve  [analysis/points_to]
+        -> analysis::project::discover  [analysis/project]
+        -> analysis::rust::Workspace::load  [analysis/rust]
+        -> analysis::rust::Workspace::load  [analysis/rust]
+        -> analysis::rust::Workspace::update  [analysis/rust]
+        -> analysis::rust::Workspace::facts  [analysis/rust]
+        -> logging::write  [logging]
+    - analysis::relative_to                        src/analysis/mod.rs:268
+  [analysis/extract]
+    + analysis::extract::with_extractor            src/analysis/extract.rs:47
+        -> λ@mod.rs:58  [analysis]  (callable object)
+        -> λ@mod.rs:58  [analysis]  (callable object)
+        -> λ@mod.rs:71  [analysis]  (callable object)
+        -> λ@mod.rs:71  [analysis]  (callable object)
+    + analysis::extract::Extractor::check          src/analysis/extract.rs:61
+    + analysis::extract::Extractor::extract        src/analysis/extract.rs:67
+        -> analysis::extract::Walker::new
+        -> analysis::extract::Walker::finish
+        -> analysis::extract::Walker::diagnostic
+        -> analysis::extract::Walker::relative
+        -> analysis::extract::Walker::visit_translation_unit
+    - analysis::extract::Walker::new               src/analysis/extract.rs:184
+        -> analysis::extract::include_dirs
+    - analysis::extract::Walker::finish            src/analysis/extract.rs:200
+        -> analysis::extract::Walker::relative
+    - analysis::extract::Walker::diagnostic        src/analysis/extract.rs:211
+    - analysis::extract::Walker::relative          src/analysis/extract.rs:220
+    - analysis::extract::Walker::loc_of            src/analysis/extract.rs:236
+        -> analysis::extract::Walker::relative
+    - analysis::extract::Walker::in_project        src/analysis/extract.rs:246
+        -> analysis::extract::Walker::loc_of
+    - analysis::extract::Walker::visit_translation_unit src/analysis/extract.rs:252
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::walk
+    - analysis::extract::Walker::walk_children     src/analysis/extract.rs:265
+        -> analysis::extract::Walker::walk
+    - analysis::extract::Walker::walk              src/analysis/extract.rs:271
+        -> analysis::extract::Walker::in_project
+        -> analysis::extract::Walker::walk_children
+        -> analysis::extract::Walker::walk_children
+        -> analysis::extract::Walker::walk_children
+        -> analysis::extract::Walker::walk_children
+        -> analysis::extract::Walker::walk_children
+        -> analysis::extract::Walker::walk_children
+        -> analysis::extract::Walker::walk
+        -> analysis::extract::Walker::function
+        -> analysis::extract::Walker::lambda
+        -> analysis::extract::Walker::field
+        -> analysis::extract::Walker::variable
+        -> analysis::extract::Walker::unexposed_declaration
+        -> analysis::extract::Walker::assignment
+        -> analysis::extract::Walker::return_statement
+        -> analysis::extract::Walker::record_initialiser
+        -> analysis::extract::Walker::range_for
+        -> analysis::extract::Walker::call
+    - analysis::extract::Walker::function          src/analysis/extract.rs:340
+        -> analysis::extract::Walker::walk
+        -> analysis::extract::Walker::function_fact
+        -> analysis::extract::Walker::parameters
+        -> analysis::extract::Walker::member_initialisers
+        -> analysis::extract::function_key
+        -> analysis::extract::function_key
+    - analysis::extract::Walker::lambda            src/analysis/extract.rs:369
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::walk_children
+        -> analysis::extract::Walker::walk
+        -> analysis::extract::Walker::parameters
+        -> analysis::extract::function_key
+        -> analysis::extract::lambda_operator
+    - analysis::extract::Walker::function_fact     src/analysis/extract.rs:409
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::is_class_kind
+        -> analysis::extract::scope_names
+        -> analysis::extract::qualified
+        -> analysis::facts::is_header  [analysis/facts]
+    - analysis::extract::Walker::parameters        src/analysis/extract.rs:455
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::slot_fact
+    - analysis::extract::Walker::member_initialisers src/analysis/extract.rs:483
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::slot_of_declaration
+    - analysis::extract::Walker::field             src/analysis/extract.rs:503
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::walk
+        -> analysis::extract::Walker::initialiser_context
+        -> analysis::extract::Walker::slot_fact
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::slot_of_declaration
+    - analysis::extract::Walker::variable          src/analysis/extract.rs:538
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::walk
+        -> analysis::extract::Walker::walk
+        -> analysis::extract::Walker::initialiser_context
+        -> analysis::extract::Walker::slot_fact
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::slot_of_declaration
+        -> analysis::extract::scope_names
+        -> analysis::extract::qualified
+    - analysis::extract::Walker::unexposed_declaration src/analysis/extract.rs:580
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::walk_children
+        -> analysis::extract::Walker::walk
+        -> analysis::extract::Walker::binding_slots
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::eval
+    - analysis::extract::Walker::binding_slots     src/analysis/extract.rs:602
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::slot_fact
+    - analysis::extract::Walker::initialiser_context src/analysis/extract.rs:626
+    - analysis::extract::Walker::static_init_function src/analysis/extract.rs:639
+    - analysis::extract::Walker::slot_fact         src/analysis/extract.rs:662
+    - analysis::extract::Walker::assignment        src/analysis/extract.rs:670
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::is_arithmetic
+        -> analysis::extract::binary_operator
+        -> analysis::extract::slots_only
+    - analysis::extract::Walker::return_statement  src/analysis/extract.rs:690
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::eval
+    - analysis::extract::Walker::record_initialiser src/analysis/extract.rs:704
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::slot_of_declaration
+        -> analysis::extract::Walker::project_record_fields
+    - analysis::extract::Walker::range_for         src/analysis/extract.rs:733
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::binding_slots
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::slot_of_declaration
+    - analysis::extract::Walker::flow_into         src/analysis/extract.rs:758
+    - analysis::extract::Walker::call              src/analysis/extract.rs:774
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::static_init_function
+        -> analysis::extract::Walker::static_init_function
+        -> analysis::extract::Walker::flow_into
+        -> analysis::extract::Walker::note_library_call
+        -> analysis::extract::Walker::push_call
+        -> analysis::extract::Walker::push_call
+        -> analysis::extract::Walker::push_call
+        -> analysis::extract::Walker::push_call
+        -> analysis::extract::Walker::eval_all
+        -> analysis::extract::Walker::eval_all
+        -> analysis::extract::Walker::eval_all
+        -> analysis::extract::Walker::eval_all
+        -> analysis::extract::Walker::resolve_call
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::slots_only
+        -> analysis::extract::source_text
+    - analysis::extract::Walker::note_library_call src/analysis/extract.rs:849
+        -> analysis::extract::scope_names
+        -> analysis::extract::library_name
+    - analysis::extract::Walker::push_call         src/analysis/extract.rs:889
+    - analysis::extract::Walker::eval_all          src/analysis/extract.rs:906
+        -> analysis::extract::Walker::eval
+    - analysis::extract::Walker::resolve_call      src/analysis/extract.rs:910
+        -> analysis::extract::Walker::in_project
+        -> analysis::extract::Walker::unreferenced_call
+        -> analysis::extract::Walker::library_call
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::slot_of_declaration
+        -> analysis::extract::is_function_kind
+        -> analysis::extract::is_slot_kind
+        -> analysis::extract::is_lambda_class
+        -> analysis::extract::is_implicit
+        -> analysis::extract::function_key
+        -> analysis::extract::strip
+        -> analysis::extract::member_object
+        -> analysis::extract::indirect_kind
+    - analysis::extract::Walker::unreferenced_call src/analysis/extract.rs:977
+        -> analysis::extract::Walker::in_project
+        -> analysis::extract::Walker::in_project
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::function_key
+        -> analysis::extract::strip
+        -> analysis::extract::overload_set
+    - analysis::extract::Walker::library_call      src/analysis/extract.rs:1049
+        -> analysis::extract::Walker::constructors_of_result
+        -> analysis::extract::Walker::eval
+        -> analysis::extract::Walker::eval
+    - analysis::extract::Walker::constructors_of_result src/analysis/extract.rs:1093
+        -> analysis::extract::Walker::in_project
+        -> λ@extract.rs:1108
+        -> analysis::extract::function_key
+    - λ@extract.rs:1108                            src/analysis/extract.rs:1108
+    - analysis::extract::Walker::eval              src/analysis/extract.rs:1131
+        -> analysis::extract::Walker::eval_into
+    - analysis::extract::Walker::eval_into         src/analysis/extract.rs:1139
+        -> analysis::extract::Walker::in_project
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_call
+        -> analysis::extract::Walker::slot_of_declaration
+        -> analysis::extract::Walker::project_record_fields
+        -> analysis::extract::is_function_kind
+        -> analysis::extract::is_slot_kind
+        -> analysis::extract::is_arithmetic
+        -> analysis::extract::is_implicit
+        -> analysis::extract::function_key
+        -> analysis::extract::function_key
+        -> analysis::extract::lambda_operator
+        -> analysis::extract::binary_operator
+    - analysis::extract::Walker::eval_call         src/analysis/extract.rs:1222
+        -> analysis::extract::Walker::loc_of
+        -> analysis::extract::Walker::resolve_call
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::extract::Walker::eval_into
+        -> analysis::facts::Loc::key  [analysis/facts]
+    - analysis::extract::Walker::slot_of_declaration src/analysis/extract.rs:1265
+        -> analysis::extract::Walker::in_project
+        -> analysis::extract::function_key
+    - analysis::extract::Walker::project_record_fields src/analysis/extract.rs:1288
+        -> analysis::extract::Walker::in_project
+    - analysis::extract::is_function_kind          src/analysis/extract.rs:1303
+    - analysis::extract::is_slot_kind              src/analysis/extract.rs:1315
+    - analysis::extract::is_class_kind             src/analysis/extract.rs:1322
+    - analysis::extract::is_lambda_class           src/analysis/extract.rs:1333
+    - analysis::extract::is_arithmetic             src/analysis/extract.rs:1340
+    - analysis::extract::is_implicit               src/analysis/extract.rs:1365
+        -> analysis::extract::is_class_kind
+    - analysis::extract::function_key              src/analysis/extract.rs:1375
+        -> analysis::extract::is_lambda_class
+        -> analysis::extract::lambda_key
+    - analysis::extract::lambda_key                src/analysis/extract.rs:1393
+        -> analysis::extract::is_function_kind
+        -> analysis::extract::function_key
+    - analysis::extract::lambda_operator           src/analysis/extract.rs:1411
+    - analysis::extract::strip                     src/analysis/extract.rs:1420
+    - analysis::extract::member_object             src/analysis/extract.rs:1432
+        -> analysis::extract::strip
+    - analysis::extract::overload_set              src/analysis/extract.rs:1443
+    - analysis::extract::indirect_kind             src/analysis/extract.rs:1462
+    - analysis::extract::binary_operator           src/analysis/extract.rs:1488
+    - analysis::extract::slots_only                src/analysis/extract.rs:1500
+    - analysis::extract::scope_names               src/analysis/extract.rs:1511
+        -> analysis::extract::is_class_kind
+        -> analysis::extract::is_lambda_class
+    - analysis::extract::qualified                 src/analysis/extract.rs:1544
+    - analysis::extract::source_text               src/analysis/extract.rs:1555
+    - analysis::extract::include_dirs              src/analysis/extract.rs:1659
+    + analysis::extract::library_name              src/analysis/extract.rs:1692
+        -> λ@extract.rs:1725
+        -> λ@extract.rs:1725
+    - λ@extract.rs:1725                            src/analysis/extract.rs:1725
+  [analysis/facts]
+    + analysis::facts::is_header                   src/analysis/facts.rs:30
+    + analysis::facts::Loc::key                    src/analysis/facts.rs:54
+  [analysis/link]
+    + analysis::link::prepare                      src/analysis/link.rs:61
+        -> analysis::link::library_calls
+        -> analysis::link::ModuleMap::new
+        -> analysis::link::ModuleMap::modules
+        -> analysis::link::Builder::merge_functions
+        -> analysis::link::Builder::collect_slot_names
+        -> analysis::link::Builder::flows
+        -> analysis::link::Builder::call
+        -> analysis::link::Builder::finish_problem
+        -> analysis::link::site_keys
+        -> analysis::link::overriders
+        -> analysis::link::location
+    + analysis::link::assemble                     src/analysis/link.rs:134
+    - analysis::link::library_calls                src/analysis/link.rs:244
+        -> analysis::link::location
+    - analysis::link::ModuleMap::new               src/analysis/link.rs:298
+    - analysis::link::ModuleMap::module_of         src/analysis/link.rs:315
+    - analysis::link::ModuleMap::modules           src/analysis/link.rs:334
+        -> analysis::link::ModuleMap::module_of
+    - analysis::link::Builder::merge_functions     src/analysis/link.rs:378
+        -> analysis::link::ModuleMap::module_of
+        -> analysis::link::location
+        -> analysis::link::function_kind
+    - analysis::link::Builder::collect_slot_names  src/analysis/link.rs:466
+        -> analysis::link::location
+    - analysis::link::Builder::node                src/analysis/link.rs:491
+        -> analysis::link::Builder::synthetic_name
+    - analysis::link::Builder::synthetic_name      src/analysis/link.rs:506
+        -> λ@link.rs:510
+        -> λ@link.rs:510
+    - λ@link.rs:510                                src/analysis/link.rs:510
+    - analysis::link::Builder::function_value      src/analysis/link.rs:542
+    - analysis::link::Builder::flows               src/analysis/link.rs:546
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::function_value
+        -> analysis::link::location
+        -> analysis::link::location
+    - analysis::link::Builder::arguments_into      src/analysis/link.rs:572
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::function_value
+        -> analysis::link::location
+        -> analysis::link::location
+        -> analysis::link::location
+    - analysis::link::Builder::call                src/analysis/link.rs:608
+        -> analysis::facts::Loc::key  [analysis/facts]
+        -> analysis::facts::Loc::key  [analysis/facts]
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::node
+        -> analysis::link::Builder::function_value
+        -> analysis::link::Builder::function_value
+        -> analysis::link::Builder::arguments_into
+        -> analysis::link::Builder::arguments_into
+        -> analysis::link::Builder::arguments_into
+        -> analysis::link::location
+        -> analysis::link::call_kind
+    - analysis::link::Builder::finish_problem      src/analysis/link.rs:752
+        -> analysis::link::Builder::node
+    - analysis::link::site_keys                    src/analysis/link.rs:782
+    - analysis::link::overriders                   src/analysis/link.rs:807
+    - analysis::link::location                     src/analysis/link.rs:833
+    - analysis::link::function_kind                src/analysis/link.rs:841
+    - analysis::link::call_kind                    src/analysis/link.rs:853
+  [analysis/points_to]
+    + analysis::points_to::solve                   src/analysis/points_to.rs:67
+        -> analysis::points_to::Solver::new
+        -> analysis::points_to::Solver::run
+    - analysis::points_to::Solver::new             src/analysis/points_to.rs:85
+    - analysis::points_to::Solver::run             src/analysis/points_to.rs:107
+        -> analysis::points_to::Solver::add_value
+        -> analysis::points_to::Solver::add_value
+        -> analysis::points_to::Solver::add_edge
+        -> analysis::points_to::Solver::dispatch
+    - analysis::points_to::Solver::add_value       src/analysis/points_to.rs:132
+    - analysis::points_to::Solver::add_edge        src/analysis/points_to.rs:138
+        -> analysis::points_to::Solver::add_value
+    - analysis::points_to::Solver::dispatch        src/analysis/points_to.rs:153
+        -> analysis::points_to::Solver::add_value
+        -> analysis::points_to::Solver::add_edge
+        -> analysis::points_to::Solver::add_edge
+  [analysis/project]
+    + analysis::project::is_source                 src/analysis/project.rs:32
+        -> analysis::project::has_extension
+    + analysis::project::is_relevant               src/analysis/project.rs:37
+        -> analysis::facts::is_header  [analysis/facts]
+        -> analysis::project::is_source
+        -> analysis::project::has_extension
+    + analysis::project::is_skipped_dir            src/analysis/project.rs:47
+    + analysis::project::discover                  src/analysis/project.rs:55
+        -> analysis::project::cmake_packages
+        -> analysis::project::from_directory
+        -> analysis::project::from_database
+    - analysis::project::cmake_packages            src/analysis/project.rs:89
+        -> analysis::project::is_skipped_dir
+        -> analysis::project::find_package_names
+    - analysis::project::find_package_names        src/analysis/project.rs:112
+    - analysis::project::from_directory            src/analysis/project.rs:135
+        -> analysis::project::collect_sources
+    - analysis::project::collect_sources           src/analysis/project.rs:155
+        -> analysis::project::is_source
+        -> analysis::project::is_skipped_dir
+        -> analysis::project::collect_sources
+    - analysis::project::from_database             src/analysis/project.rs:175
+        -> analysis::project::inside_root
+        -> analysis::project::clean_arguments
+        -> analysis::project::absolute
+    - analysis::project::inside_root               src/analysis/project.rs:213
+        -> analysis::project::is_skipped_dir
+    - analysis::project::clean_arguments           src/analysis/project.rs:227
+        -> analysis::project::absolute
+        -> analysis::project::absolute
+        -> analysis::project::absolute
+        -> analysis::project::absolute
+    - analysis::project::absolute                  src/analysis/project.rs:266
+    - analysis::project::has_extension             src/analysis/project.rs:275
+  [analysis/rust]
+    + analysis::rust::Workspace::load              src/analysis/rust.rs:84
+    + analysis::rust::Workspace::update            src/analysis/rust.rs:108
+    + analysis::rust::Workspace::facts             src/analysis/rust.rs:133
+        -> analysis::rust::Walker::new
+        -> analysis::rust::Walker::run
+    - analysis::rust::Walker::new                  src/analysis/rust.rs:187
+    - analysis::rust::Walker::library_of           src/analysis/rust.rs:237
+    - analysis::rust::Walker::note_library_call    src/analysis/rust.rs:264
+        -> analysis::rust::Walker::library_of
+        -> analysis::rust::Walker::naming
+        -> analysis::rust::Walker::owner
+    - analysis::rust::Walker::run                  src/analysis/rust.rs:285
+        -> analysis::rust::Walker::module_path
+        -> analysis::rust::Walker::function_fact
+        -> analysis::rust::Walker::record_override
+        -> analysis::rust::Walker::walk_function
+        -> analysis::rust::Walker::initialiser
+        -> analysis::rust::Walker::initialiser
+    - analysis::rust::Walker::module_path          src/analysis/rust.rs:389
+    - analysis::rust::Walker::naming               src/analysis/rust.rs:406
+        -> analysis::rust::Walker::module_path
+        -> analysis::rust::strip_generics
+    - analysis::rust::Walker::key_of               src/analysis/rust.rs:470
+        -> analysis::rust::Walker::naming
+    - analysis::rust::Walker::position             src/analysis/rust.rs:489
+    - analysis::rust::Walker::loc                  src/analysis/rust.rs:501
+        -> analysis::rust::Walker::position
+    - analysis::rust::Walker::loc_in               src/analysis/rust.rs:509
+        -> analysis::rust::Walker::position
+    - analysis::rust::Walker::function_fact        src/analysis/rust.rs:516
+        -> analysis::rust::Walker::naming
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::parameter_slots
+        -> analysis::rust::header
+    - analysis::rust::Walker::parameter_slots      src/analysis/rust.rs:566
+        -> analysis::rust::Walker::sema_loc_or
+        -> analysis::rust::Walker::slot_fact
+    - analysis::rust::Walker::sema_loc_or          src/analysis/rust.rs:580
+        -> analysis::rust::Walker::loc
+    - analysis::rust::Walker::record_override      src/analysis/rust.rs:590
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::key_of
+    - analysis::rust::Walker::walk_function        src/analysis/rust.rs:610
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::flow
+    - analysis::rust::Walker::initialiser          src/analysis/rust.rs:625
+        -> analysis::rust::Walker::module_path
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::flow
+        -> analysis::rust::Walker::slot_fact
+    - analysis::rust::Walker::owner                src/analysis/rust.rs:648
+    - analysis::rust::Walker::eval                 src/analysis/rust.rs:656
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::owner
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::block
+        -> analysis::rust::Walker::block
+        -> analysis::rust::Walker::block
+        -> analysis::rust::Walker::block
+        -> analysis::rust::Walker::walk_children
+        -> analysis::rust::Walker::expand
+        -> analysis::rust::Walker::path_value
+        -> analysis::rust::Walker::field_slot
+        -> analysis::rust::Walker::record_literal
+        -> analysis::rust::Walker::place
+        -> analysis::rust::Walker::bind
+        -> analysis::rust::Walker::bind
+        -> analysis::rust::Walker::bind
+        -> analysis::rust::Walker::lambda
+        -> analysis::rust::Walker::call
+        -> analysis::rust::Walker::method_call
+        -> analysis::rust::Walker::flow
+        -> analysis::rust::Walker::flow
+        -> analysis::rust::Walker::mark_out_parameter
+    - analysis::rust::Walker::eval_opt             src/analysis/rust.rs:773
+        -> analysis::rust::Walker::eval
+    - analysis::rust::Walker::block                src/analysis/rust.rs:778
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::statement
+    - analysis::rust::Walker::statement            src/analysis/rust.rs:788
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::block
+        -> analysis::rust::Walker::expand
+        -> analysis::rust::Walker::bind
+    - analysis::rust::Walker::walk_children        src/analysis/rust.rs:813
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::statement
+        -> analysis::rust::Walker::walk_children
+    - analysis::rust::Walker::expand               src/analysis/rust.rs:825
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::walk_children
+    - analysis::rust::Walker::path_value           src/analysis/rust.rs:845
+        -> analysis::rust::Walker::module_path
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::local_slot
+        -> analysis::rust::Walker::slot_fact
+    - analysis::rust::Walker::local_slot           src/analysis/rust.rs:878
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::loc_in
+        -> analysis::rust::Walker::owner
+        -> analysis::rust::Walker::function_of
+        -> analysis::rust::Walker::slot_fact
+    - analysis::rust::Walker::function_of          src/analysis/rust.rs:916
+    - analysis::rust::Walker::field_slot           src/analysis/rust.rs:925
+        -> analysis::rust::Walker::field_key
+    - analysis::rust::Walker::field_key            src/analysis/rust.rs:948
+        -> analysis::rust::Walker::module_path
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::slot_fact
+    - analysis::rust::Walker::record_literal       src/analysis/rust.rs:977
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::local_slot
+        -> analysis::rust::Walker::field_key
+        -> analysis::rust::Walker::flow
+    - analysis::rust::Walker::place                src/analysis/rust.rs:1007
+        -> analysis::rust::Walker::path_value
+        -> analysis::rust::Walker::field_slot
+        -> analysis::rust::Walker::place
+        -> analysis::rust::Walker::place
+        -> analysis::rust::Walker::place
+        -> analysis::rust::Walker::place
+        -> analysis::rust::Walker::place
+    - analysis::rust::Walker::bind                 src/analysis/rust.rs:1040
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::local_slot
+        -> analysis::rust::Walker::flow
+    - analysis::rust::Walker::lambda               src/analysis/rust.rs:1055
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::parameter_slots
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::flow
+        -> analysis::rust::collapse
+    - analysis::rust::Walker::folded               src/analysis/rust.rs:1108
+        -> analysis::rust::Walker::eval_opt
+        -> analysis::rust::Walker::bind
+    - analysis::rust::Walker::call                 src/analysis/rust.rs:1121
+        -> analysis::rust::Walker::note_library_call
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::library_call
+        -> analysis::rust::Walker::library_call
+        -> analysis::rust::Walker::library_call
+        -> analysis::rust::Walker::static_target
+        -> analysis::rust::Walker::dispatch
+        -> analysis::rust::Walker::result_of
+        -> analysis::rust::Walker::result_of
+        -> analysis::rust::Walker::result_of
+    - analysis::rust::Walker::method_call          src/analysis/rust.rs:1189
+        -> analysis::rust::Walker::note_library_call
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::place
+        -> analysis::rust::Walker::library_call
+        -> analysis::rust::Walker::dispatch
+        -> analysis::rust::Walker::result_of
+        -> analysis::rust::Walker::flow
+        -> analysis::rust::Walker::mark_out_parameter
+    - analysis::rust::Walker::library_call         src/analysis/rust.rs:1240
+        -> analysis::rust::Walker::loc
+        -> analysis::rust::Walker::eval
+        -> analysis::rust::Walker::folded
+        -> analysis::rust::Walker::named_function
+        -> analysis::rust::Walker::record
+        -> analysis::rust::Walker::record
+        -> analysis::rust::strip
+    - analysis::rust::Walker::named_function       src/analysis/rust.rs:1291
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::static_target
+    - analysis::rust::Walker::static_target        src/analysis/rust.rs:1307
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::strip
+    - analysis::rust::Walker::dispatch             src/analysis/rust.rs:1327
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::key_of
+        -> analysis::rust::Walker::key_of
+    - analysis::rust::Walker::result_of            src/analysis/rust.rs:1360
+        -> analysis::facts::Loc::key  [analysis/facts]
+        -> analysis::rust::Walker::record
+    - analysis::rust::Walker::record               src/analysis/rust.rs:1378
+        -> analysis::rust::Walker::owner
+        -> analysis::rust::collapse
+        -> analysis::rust::elide
+    - analysis::rust::Walker::flow                 src/analysis/rust.rs:1394
+    - analysis::rust::Walker::mark_out_parameter   src/analysis/rust.rs:1409
+    - analysis::rust::Walker::slot_fact            src/analysis/rust.rs:1419
+    - analysis::rust::strip                        src/analysis/rust.rs:1427
+        -> analysis::rust::strip
+        -> analysis::rust::strip
+    - analysis::rust::header                       src/analysis/rust.rs:1436
+        -> analysis::rust::collapse
+    - analysis::rust::collapse                     src/analysis/rust.rs:1459
+    - analysis::rust::elide                        src/analysis/rust.rs:1463
+    - analysis::rust::strip_generics               src/analysis/rust.rs:1471
+  [cli]
+    + cli::parse                                   src/cli.rs:83
+  [export]
+    + export::write                                src/export/mod.rs:33
+        -> export::drawio::mxfile  [export/drawio]
+        -> export::png::encode  [export/png]
+        -> export::svg::render  [export/svg]
+        -> export::svg::render  [export/svg]
+    + export::file_name                            src/export/mod.rs:43
+        -> scene::ExportFormat::extension  [scene]
+    - export::xml_escape                           src/export/mod.rs:65
+    - export::elide                                src/export/mod.rs:82
+    - export::canvas_size                          src/export/mod.rs:92
+  [export/drawio]
+    + export::drawio::mxfile                       src/export/drawio.rs:20
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::canvas_size  [export]
+        -> export::drawio::title_cell
+        -> export::drawio::panel_cell
+        -> export::drawio::node_cell
+        -> export::drawio::anchor
+        -> export::drawio::anchor
+        -> export::drawio::segment_hints
+        -> export::drawio::label_geometry
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::edge  [palette]
+        -> scene::Edge::total  [scene]
+        -> scene::Edge::total  [scene]
+    - export::drawio::title_cell                   src/export/drawio.rs:108
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::drawio::html_escape
+        -> export::drawio::html_escape
+        -> export::drawio::round
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+    - export::drawio::panel_cell                   src/export/drawio.rs:128
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::drawio::html_escape
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+    - export::drawio::node_cell                    src/export/drawio.rs:150
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::drawio::html_escape
+        -> export::drawio::html_escape
+        -> export::drawio::html_escape
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> export::drawio::round
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::node  [palette]
+        -> palette::tag  [palette]
+        -> scene::Node::tag_row  [scene]
+    - export::drawio::anchor                       src/export/drawio.rs:216
+        -> λ@drawio.rs:220
+        -> λ@drawio.rs:220
+    - λ@drawio.rs:220                              src/export/drawio.rs:220
+    - export::drawio::segment_hints                src/export/drawio.rs:228
+    - export::drawio::label_geometry               src/export/drawio.rs:247
+    - export::drawio::html_escape                  src/export/drawio.rs:281
+    - export::drawio::round                        src/export/drawio.rs:287
+  [export/png]
+    + export::png::encode                          src/export/png.rs:19
+        -> export::png::fonts
+        -> export::png::insert_text_chunk
+        -> export::png::url_encode
+    - export::png::fonts                           src/export/png.rs:45
+    - export::png::insert_text_chunk               src/export/png.rs:61
+        -> export::png::crc32
+    - export::png::url_encode                      src/export/png.rs:85
+    - export::png::crc32                           src/export/png.rs:107
+  [export/svg]
+    + export::svg::render                          src/export/svg.rs:24
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::elide  [export]
+        -> export::canvas_size  [export]
+        -> export::svg::edge_shapes
+        -> export::svg::panel_shapes
+        -> export::svg::node_shapes
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+    - export::svg::points                          src/export/svg.rs:71
+    - export::svg::edge_shapes                     src/export/svg.rs:79
+        -> export::svg::points
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::edge  [palette]
+        -> scene::Edge::total  [scene]
+    - export::svg::panel_shapes                    src/export/svg.rs:136
+        -> export::xml_escape  [export]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+    - export::svg::tag_shapes                      src/export/svg.rs:153
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::tag  [palette]
+    - export::svg::node_shapes                     src/export/svg.rs:171
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::xml_escape  [export]
+        -> export::elide  [export]
+        -> export::elide  [export]
+        -> export::svg::tag_shapes
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::Rgb::hex  [palette]
+        -> palette::node  [palette]
+        -> scene::Node::tag_row  [scene]
+  [graph]
+    + graph::spawn                                 src/graph/mod.rs:31
+        -> graph::send
+        -> graph::send
+        -> graph::State::apply
+        -> graph::State::apply
+        -> graph::State::request
+        -> graph::State::request
+        -> graph::State::rebuild
+        -> graph::State::restamp
+        -> graph::State::placeholder
+    - graph::send                                  src/graph/mod.rs:71
+        -> λ@main.rs:108  [(root)]  (callable object)
+    - graph::State::apply                          src/graph/mod.rs:96
+    - graph::State::request                        src/graph/mod.rs:117
+    - graph::State::rebuild                        src/graph/mod.rs:126
+        -> graph::State::stamp
+        -> graph::State::placeholder
+        -> graph::compose
+        -> logging::write  [logging]
+    - graph::State::restamp                        src/graph/mod.rs:149
+        -> graph::State::stamp
+        -> graph::State::placeholder
+    - graph::State::stamp                          src/graph/mod.rs:155
+    - graph::State::placeholder                    src/graph/mod.rs:165
+        -> graph::State::stamp
+    + graph::compose                               src/graph/mod.rs:189
+        -> graph::place_tags
+        -> graph::place_corner
+        -> graph::labels::size  [graph/labels]
+        -> graph::labels::place  [graph/labels]
+        -> graph::layout::layout  [graph/layout]
+        -> graph::layout::parallel  [graph/layout]
+        -> graph::layout::count_crossings  [graph/layout]
+        -> graph::views::build  [graph/views]
+        -> logging::write  [logging]
+        -> scene::Edge::total  [scene]
+        -> scene::Edge::total  [scene]
+    - graph::place_tags                            src/graph/mod.rs:281
+        -> graph::views::tag_width  [graph/views]
+        -> graph::views::tag_width  [graph/views]
+    - graph::place_corner                          src/graph/mod.rs:333
+  [graph/labels]
+    + graph::labels::size                          src/graph/labels.rs:13
+    + graph::labels::place                         src/graph/labels.rs:19
+        -> graph::labels::candidates
+        -> graph::labels::longest_middle
+        -> graph::labels::rect
+        -> graph::labels::rect
+        -> graph::labels::overlaps
+    - graph::labels::candidates                    src/graph/labels.rs:68
+        -> graph::labels::rect
+        -> graph::labels::overlaps
+        -> graph::labels::touches
+    - graph::labels::longest_middle                src/graph/labels.rs:121
+        -> graph::labels::span
+        -> graph::labels::span
+    - graph::labels::span                          src/graph/labels.rs:128
+    - graph::labels::rect                          src/graph/labels.rs:132
+    - graph::labels::overlaps                      src/graph/labels.rs:141
+    - graph::labels::touches                       src/graph/labels.rs:146
+  [graph/layout]
+    + graph::layout::layout                        src/graph/layout.rs:94
+        -> graph::layout::assign_ranks
+        -> graph::layout::LayeredGraph::build
+        -> graph::layout::LayeredGraph::positions
+        -> graph::layout::LayeredGraph::order_layers
+        -> graph::layout::LayeredGraph::crossings
+        -> graph::layout::LayeredGraph::place
+        -> graph::layout::LayeredGraph::route
+    + graph::layout::parallel                      src/graph/layout.rs:135
+    - graph::layout::assign_ranks                  src/graph/layout.rs:168
+    - graph::layout::Run::span                     src/graph/layout.rs:317
+    - graph::layout::Run::up_stubs                 src/graph/layout.rs:322
+    - graph::layout::Run::down_stubs               src/graph/layout.rs:331
+    - graph::layout::LayeredGraph::build           src/graph/layout.rs:353
+    - graph::layout::LayeredGraph::vertex_count    src/graph/layout.rs:423
+    - graph::layout::LayeredGraph::neighbours      src/graph/layout.rs:427
+        -> graph::layout::LayeredGraph::vertex_count
+        -> graph::layout::LayeredGraph::vertex_count
+    - graph::layout::LayeredGraph::positions       src/graph/layout.rs:437
+        -> graph::layout::LayeredGraph::vertex_count
+    - graph::layout::LayeredGraph::order_layers    src/graph/layout.rs:452
+        -> graph::layout::LayeredGraph::neighbours
+        -> graph::layout::LayeredGraph::positions
+        -> graph::layout::LayeredGraph::positions
+        -> graph::layout::LayeredGraph::depth_first_order
+        -> graph::layout::LayeredGraph::swap_neighbours
+        -> graph::layout::LayeredGraph::crossings
+        -> graph::layout::LayeredGraph::crossings
+        -> graph::layout::sort_key
+    - graph::layout::LayeredGraph::depth_first_order src/graph/layout.rs:494
+        -> graph::layout::LayeredGraph::vertex_count
+    - graph::layout::LayeredGraph::swap_neighbours src/graph/layout.rs:529
+        -> λ@layout.rs:530
+        -> λ@layout.rs:530
+    - λ@layout.rs:530                              src/graph/layout.rs:530
+    - graph::layout::LayeredGraph::crossings       src/graph/layout.rs:562
+    - graph::layout::LayeredGraph::half_width      src/graph/layout.rs:596
+    - graph::layout::LayeredGraph::separation      src/graph/layout.rs:605
+        -> graph::layout::LayeredGraph::half_width
+        -> graph::layout::LayeredGraph::half_width
+    - graph::layout::LayeredGraph::place           src/graph/layout.rs:614
+        -> graph::layout::LayeredGraph::vertex_count
+        -> graph::layout::LayeredGraph::neighbours
+        -> graph::layout::LayeredGraph::half_width
+        -> graph::layout::LayeredGraph::separation
+        -> λ@layout.rs:629
+        -> λ@layout.rs:629
+        -> graph::layout::LayeredGraph::inner_segment_conflicts
+        -> graph::layout::LayeredGraph::align_and_compact
+    - λ@layout.rs:629                              src/graph/layout.rs:629
+        -> graph::layout::LayeredGraph::half_width
+        -> graph::layout::LayeredGraph::half_width
+    - graph::layout::LayeredGraph::inner_segment_conflicts src/graph/layout.rs:681
+        -> graph::layout::LayeredGraph::positions
+    - graph::layout::LayeredGraph::align_and_compact src/graph/layout.rs:711
+        -> graph::layout::LayeredGraph::vertex_count
+        -> graph::layout::LayeredGraph::separation
+    - graph::layout::LayeredGraph::ports           src/graph/layout.rs:815
+        -> λ@layout.rs:817
+        -> λ@layout.rs:817
+        -> λ@layout.rs:905
+        -> λ@layout.rs:905
+    - λ@layout.rs:817                              src/graph/layout.rs:817
+    - λ@layout.rs:905                              src/graph/layout.rs:905
+    - graph::layout::LayeredGraph::straighten      src/graph/layout.rs:938
+        -> graph::layout::LayeredGraph::vertex_count
+        -> λ@layout.rs:950
+        -> λ@layout.rs:950
+        -> λ@layout.rs:950
+        -> λ@layout.rs:967
+    - λ@layout.rs:950                              src/graph/layout.rs:950
+    - λ@layout.rs:967                              src/graph/layout.rs:967
+        -> graph::layout::LayeredGraph::separation
+        -> graph::layout::LayeredGraph::separation
+    - graph::layout::LayeredGraph::route           src/graph/layout.rs:1002
+        -> graph::layout::LayeredGraph::vertex_count
+        -> graph::layout::LayeredGraph::half_width
+        -> graph::layout::LayeredGraph::ports
+        -> graph::layout::LayeredGraph::straighten
+        -> λ@layout.rs:1005
+        -> λ@layout.rs:1005
+        -> λ@layout.rs:1005
+        -> λ@layout.rs:1005
+        -> λ@layout.rs:1005
+        -> λ@layout.rs:1005
+        -> λ@layout.rs:1058
+        -> λ@layout.rs:1058
+        -> λ@layout.rs:1080
+        -> λ@layout.rs:1080
+        -> λ@layout.rs:1084
+        -> λ@layout.rs:1084
+        -> λ@layout.rs:1084
+        -> λ@layout.rs:1085
+        -> λ@layout.rs:1086
+        -> λ@layout.rs:1086
+        -> graph::layout::assign_tracks
+        -> graph::layout::simplify
+    - λ@layout.rs:1005                             src/graph/layout.rs:1005
+    - λ@layout.rs:1058                             src/graph/layout.rs:1058
+    - λ@layout.rs:1080                             src/graph/layout.rs:1080
+    - λ@layout.rs:1084                             src/graph/layout.rs:1084
+    - λ@layout.rs:1085                             src/graph/layout.rs:1085
+    - λ@layout.rs:1086                             src/graph/layout.rs:1086
+    - graph::layout::sort_key                      src/graph/layout.rs:1156
+    - graph::layout::assign_tracks                 src/graph/layout.rs:1187
+        -> graph::layout::Run::span
+        -> graph::layout::Run::span
+        -> λ@layout.rs:1193
+        -> λ@layout.rs:1193
+        -> λ@layout.rs:1234
+        -> λ@layout.rs:1234
+        -> λ@layout.rs:1244
+        -> λ@layout.rs:1244
+    - λ@layout.rs:1192                             src/graph/layout.rs:1192
+    - λ@layout.rs:1193                             src/graph/layout.rs:1193
+        -> graph::layout::Run::span
+        -> graph::layout::Run::span
+        -> graph::layout::Run::up_stubs
+        -> graph::layout::Run::down_stubs
+        -> λ@layout.rs:1192
+        -> λ@layout.rs:1192
+    - λ@layout.rs:1230                             src/graph/layout.rs:1230
+        -> graph::layout::Run::span
+    - λ@layout.rs:1234                             src/graph/layout.rs:1234
+        -> λ@layout.rs:1230
+        -> λ@layout.rs:1230
+    - λ@layout.rs:1244                             src/graph/layout.rs:1244
+    - graph::layout::simplify                      src/graph/layout.rs:1290
+    + graph::layout::count_crossings               src/graph/layout.rs:1313
+        -> λ@layout.rs:1318
+    - λ@layout.rs:1318                             src/graph/layout.rs:1318
+        -> λ@layout.rs:1319
+        -> λ@layout.rs:1319
+        -> λ@layout.rs:1319
+        -> λ@layout.rs:1319
+    - λ@layout.rs:1319                             src/graph/layout.rs:1319
+  [graph/views]
+    + graph::views::build                          src/graph/views.rs:71
+        -> graph::views::validate
+        -> graph::views::Index::new
+        -> graph::views::Builder::new
+        -> graph::views::Builder::finish
+        -> graph::views::Builder::overview
+        -> graph::views::Builder::module
+        -> graph::views::Builder::pointers
+        -> graph::views::title
+        -> graph::views::description
+        -> graph::views::crumbs
+        -> graph::views::navigation
+        -> graph::views::site_list
+        -> graph::views::status
+        -> graph::views::diagnostic_line
+    - graph::views::validate                       src/graph/views.rs:115
+        -> graph::views::find_function
+        -> graph::views::find_site
+        -> model::Program::module_by_path  [model]
+    - graph::views::find_function                  src/graph/views.rs:146
+        -> model::Program::function_by_key  [model]
+    - graph::views::find_site                      src/graph/views.rs:153
+        -> model::Location::short  [model]
+        -> model::Program::slot_by_key  [model]
+    - graph::views::Index::new                     src/graph/views.rs:183
+    - graph::views::Builder::new                   src/graph/views.rs:260
+    - graph::views::Builder::shows_library         src/graph/views.rs:283
+    - graph::views::Builder::utility_tag           src/graph/views.rs:293
+        -> graph::views::function_title
+        -> model::Module::display_name  [model]
+    - graph::views::Builder::library_tag           src/graph/views.rs:312
+        -> graph::views::Builder::shows_library
+    - graph::views::Builder::corner_nodes          src/graph/views.rs:334
+        -> graph::views::plural
+        -> graph::views::plural
+        -> graph::views::users_details
+        -> graph::views::users_details
+        -> graph::views::node_size
+        -> graph::views::node_size
+        -> graph::views::module_details
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> model::Module::display_name  [model]
+    - graph::views::Builder::finish                src/graph/views.rs:386
+        -> graph::views::Builder::corner_nodes
+        -> graph::views::Builder::finish_graph
+        -> graph::views::tag_width
+        -> graph::views::tag_width
+    - graph::views::Builder::finish_graph          src/graph/views.rs:438
+    - graph::views::Builder::node                  src/graph/views.rs:464
+        -> λ@views.rs:545  (callable object)
+        -> λ@views.rs:658  (callable object)
+        -> λ@views.rs:701  (callable object)
+        -> λ@views.rs:733  (callable object)
+        -> λ@views.rs:816  (callable object)
+        -> λ@views.rs:851  (callable object)
+    - graph::views::Builder::edge                  src/graph/views.rs:476
+    - graph::views::Builder::overview              src/graph/views.rs:488
+        -> graph::views::Builder::utility_tag
+        -> graph::views::Builder::library_tag
+        -> graph::views::Builder::edge
+        -> graph::views::Builder::module_node
+        -> graph::views::Builder::module_node
+        -> graph::views::Builder::module_node
+        -> graph::views::Builder::module_node
+        -> graph::views::Builder::module_node
+        -> graph::views::call_style
+        -> graph::views::focus_on
+        -> graph::views::function_title
+        -> graph::views::function_title
+        -> graph::views::source
+        -> graph::views::Detail::heading
+        -> model::Module::display_name  [model]
+        -> model::Module::display_name  [model]
+        -> model::CallKind::label  [model]
+    - graph::views::Builder::module_node           src/graph/views.rs:541
+        -> graph::views::Builder::node
+    - λ@views.rs:545                               src/graph/views.rs:545
+        -> graph::views::functions_of
+        -> graph::views::functions_of
+        -> graph::views::is_public
+        -> graph::views::node_size
+        -> graph::views::module_details
+        -> model::Module::display_name  [model]
+    - graph::views::Builder::module                src/graph/views.rs:586
+        -> graph::views::Builder::utility_tag
+        -> graph::views::Builder::library_tag
+        -> graph::views::Builder::edge
+        -> graph::views::Builder::edge
+        -> graph::views::Builder::edge
+        -> graph::views::Builder::edge
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::member_node
+        -> graph::views::Builder::external_node
+        -> graph::views::Builder::caller_node
+        -> graph::views::functions_of
+        -> graph::views::reachable_inside
+        -> graph::views::call_style
+        -> graph::views::call_style
+        -> graph::views::call_detail
+        -> model::Program::module_by_path  [model]
+        -> model::Program::function_by_key  [model]
+    - graph::views::Builder::member_node           src/graph/views.rs:655
+        -> graph::views::Builder::node
+    - λ@views.rs:658                               src/graph/views.rs:658
+        -> graph::views::is_public
+        -> graph::views::focus_on
+        -> graph::views::function_title
+        -> graph::views::file_line
+        -> graph::views::source
+        -> graph::views::node_size
+        -> graph::views::function_details
+    - graph::views::Builder::external_node         src/graph/views.rs:698
+        -> graph::views::Builder::node
+    - λ@views.rs:701                               src/graph/views.rs:701
+        -> graph::views::focus_on
+        -> graph::views::function_title
+        -> graph::views::source
+        -> graph::views::node_size
+        -> graph::views::function_details
+        -> model::Module::display_name  [model]
+    - graph::views::Builder::caller_node           src/graph/views.rs:729
+        -> graph::views::Builder::node
+    - λ@views.rs:733                               src/graph/views.rs:733
+        -> graph::views::node_size
+        -> graph::views::module_details
+        -> model::Module::display_name  [model]
+    - graph::views::Builder::pointers              src/graph/views.rs:765
+        -> graph::views::Builder::edge
+        -> λ@views.rs:767
+        -> λ@views.rs:767
+        -> graph::views::Builder::source_node
+        -> graph::views::Builder::slot_node
+        -> graph::views::Builder::slot_node
+        -> graph::views::Builder::slot_node
+        -> graph::views::source
+        -> model::Program::slot_by_key  [model]
+    - λ@views.rs:767                               src/graph/views.rs:767
+    - graph::views::Builder::source_node           src/graph/views.rs:813
+        -> graph::views::Builder::node
+    - λ@views.rs:816                               src/graph/views.rs:816
+        -> graph::views::focus_on
+        -> graph::views::function_title
+        -> graph::views::file_line
+        -> graph::views::source
+        -> graph::views::node_size
+        -> graph::views::function_details
+        -> model::Module::display_name  [model]
+    - graph::views::Builder::slot_node             src/graph/views.rs:848
+        -> graph::views::Builder::node
+    - λ@views.rs:851                               src/graph/views.rs:851
+        -> graph::views::function_title
+        -> graph::views::file_line
+        -> graph::views::source
+        -> graph::views::node_size
+        -> graph::views::slot_details
+        -> model::SlotKind::label  [model]
+    - graph::views::functions_of                   src/graph/views.rs:899
+    - graph::views::is_public                      src/graph/views.rs:908
+    - graph::views::reachable_inside               src/graph/views.rs:914
+    - graph::views::call_style                     src/graph/views.rs:945
+    - graph::views::focus_on                       src/graph/views.rs:955
+    - graph::views::function_title                 src/graph/views.rs:966
+    - graph::views::file_line                      src/graph/views.rs:981
+    - graph::views::source                         src/graph/views.rs:986
+        -> model::Location::short  [model]
+    + graph::views::tag_width                      src/graph/views.rs:1006
+    - graph::views::plural                         src/graph/views.rs:1010
+    - graph::views::users_details                  src/graph/views.rs:1019
+        -> graph::views::plural
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+    - graph::views::node_size                      src/graph/views.rs:1037
+    - graph::views::kind_text                      src/graph/views.rs:1046
+    - graph::views::call_detail                    src/graph/views.rs:1072
+        -> graph::views::focus_on
+        -> graph::views::function_title
+        -> graph::views::function_title
+        -> graph::views::source
+        -> model::CallKind::label  [model]
+    - graph::views::function_details               src/graph/views.rs:1091
+        -> graph::views::focus_on
+        -> graph::views::focus_on
+        -> graph::views::function_title
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::kind_text
+        -> λ@views.rs:1122
+        -> λ@views.rs:1122
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> model::Location::short  [model]
+        -> model::Module::display_name  [model]
+        -> model::CallKind::label  [model]
+    - λ@views.rs:1122                              src/graph/views.rs:1122
+        -> graph::views::focus_on
+        -> graph::views::function_title
+        -> graph::views::source
+        -> λ@views.rs:1153  (callable object)
+        -> λ@views.rs:1156  (callable object)
+        -> graph::views::Detail::heading
+        -> model::Module::display_name  [model]
+        -> model::CallKind::label  [model]
+    - λ@views.rs:1153                              src/graph/views.rs:1153
+    - λ@views.rs:1156                              src/graph/views.rs:1156
+    - graph::views::module_details                 src/graph/views.rs:1205
+        -> graph::views::functions_of
+        -> graph::views::functions_of
+        -> graph::views::is_public
+        -> graph::views::focus_on
+        -> graph::views::function_title
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> model::Module::display_name  [model]
+        -> model::Module::display_name  [model]
+    - graph::views::slot_details                   src/graph/views.rs:1293
+        -> graph::views::focus_on
+        -> graph::views::focus_on
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::source
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::heading
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> graph::views::Detail::line
+        -> model::Location::short  [model]
+        -> model::CallKind::label  [model]
+        -> model::SlotKind::label  [model]
+    - graph::views::Detail::heading                src/graph/views.rs:1355
+    - graph::views::Detail::line                   src/graph/views.rs:1363
+    - graph::views::title                          src/graph/views.rs:1374
+        -> graph::views::function_title
+        -> graph::views::display_path
+        -> graph::views::display_path
+        -> model::Program::function_by_key  [model]
+        -> model::Program::slot_by_key  [model]
+    - graph::views::description                    src/graph/views.rs:1399
+    - graph::views::display_path                   src/graph/views.rs:1420
+    - graph::views::crumbs                         src/graph/views.rs:1424
+        -> graph::views::function_title
+        -> graph::views::display_path
+        -> model::Program::function_by_key  [model]
+        -> model::Program::slot_by_key  [model]
+    - graph::views::navigation                     src/graph/views.rs:1469
+        -> graph::views::functions_of
+        -> graph::views::functions_of
+        -> graph::views::is_public
+        -> model::Program::module_by_path  [model]
+    - graph::views::site_list                      src/graph/views.rs:1523
+        -> model::Location::short  [model]
+        -> model::CallKind::label  [model]
+    - graph::views::status                         src/graph/views.rs:1547
+    - graph::views::diagnostic_line                src/graph/views.rs:1566
+        -> model::Location::short  [model]
+  [launcher]
+    + launcher::from_template                      src/launcher.rs:15
+        -> launcher::on_path
+    + launcher::Launcher::open                     src/launcher.rs:27
+        -> λ@launcher.rs:28
+    - λ@launcher.rs:28                             src/launcher.rs:28
+    - launcher::on_path                            src/launcher.rs:45
+  [logging]
+    + logging::Level::label                        src/logging.rs:30
+    + logging::Level::parse                        src/logging.rs:39
+    + logging::init                                src/logging.rs:73
+        -> logging::Logger::new
+    + logging::write                               src/logging.rs:85
+        -> logging::Level::label
+        -> logging::Logger::new
+    + logging::recent                              src/logging.rs:122
+    + logging::revision                            src/logging.rs:134
+    - logging::Logger::new                         src/logging.rs:141
+  [model]
+    + model::Location::short                       src/model.rs:35
+    + model::Module::display_name                  src/model.rs:81
+    + model::CallKind::label                       src/model.rs:151
+    + model::SlotKind::label                       src/model.rs:187
+    + model::Program::module_by_path               src/model.rs:260
+    + model::Program::function_by_key              src/model.rs:264
+    + model::Program::slot_by_key                  src/model.rs:268
+  [palette]
+    + palette::Rgb::hex                            src/palette.rs:16
+    + palette::node                                src/palette.rs:62
+    + palette::tag                                 src/palette.rs:149
+    + palette::edge                                src/palette.rs:159
+    + palette::role_label                          src/palette.rs:204
+  [report]
+    + report::render                               src/report.rs:8
+        -> model::Location::short  [model]
+        -> report::modules
+        -> report::dependencies
+        -> report::libraries
+        -> report::indirect_sites
+        -> report::functions
+    - report::modules                              src/report.rs:43
+        -> model::Module::display_name  [model]
+    - report::dependencies                         src/report.rs:66
+        -> model::Module::display_name  [model]
+        -> model::Module::display_name  [model]
+        -> model::CallKind::label  [model]
+    - report::libraries                            src/report.rs:93
+        -> model::Module::display_name  [model]
+    - report::indirect_sites                       src/report.rs:122
+        -> model::Location::short  [model]
+        -> model::CallKind::label  [model]
+        -> report::taken_at
+    - report::functions                            src/report.rs:148
+        -> model::Location::short  [model]
+        -> model::Module::display_name  [model]
+        -> model::Module::display_name  [model]
+        -> model::CallKind::label  [model]
+    - report::taken_at                             src/report.rs:189
+        -> model::Location::short  [model]
+  [scene]
+    + scene::ViewRequest::parse                    src/scene.rs:34
+    + scene::LibraryTags::parse                    src/scene.rs:75
+    + scene::EdgeStyle::label                      src/scene.rs:165
+    + scene::Node::in_corner                       src/scene.rs:223
+    + scene::Node::tag_row                         src/scene.rs:228
+        -> scene::Node::in_corner
+    + scene::Edge::total                           src/scene.rs:260
+    + scene::ExportFormat::extension               src/scene.rs:281
+    + scene::ExportFormat::for_path                src/scene.rs:289
+  [ui]
+    + ui::run                                      src/ui/mod.rs:51
+        -> λ@mod.rs:67  (callable object)
+    - λ@mod.rs:67                                  src/ui/mod.rs:67
+        -> ui::App::new
+        -> ui::theme::apply  [ui/theme]
+    - λ@mod.rs:70                                  src/ui/mod.rs:70
+    - ui::App::new                                 src/ui/mod.rs:93
+        -> ui::canvas::Canvas::new  [ui/canvas]
+    - ui::App::accept                              src/ui/mod.rs:110
+        -> ui::canvas::Canvas::request_fit  [ui/canvas]
+    - ui::App::send                                src/ui/mod.rs:128
+    - ui::App::apply                               src/ui/mod.rs:135
+        -> λ@main.rs:115  [(root)]  (callable object)
+        -> λ@main.rs:125  [(root)]  (callable object)
+        -> logging::write  [logging]
+        -> ui::App::send
+        -> ui::App::send
+        -> ui::App::send
+        -> ui::App::send
+        -> ui::canvas::Canvas::request_fit  [ui/canvas]
+    + ui::<App as App>::logic                      src/ui/mod.rs:204
+        -> ui::App::accept
+    + ui::<App as App>::ui                         src/ui/mod.rs:210
+        -> ui::App::apply
+        -> ui::canvas::Canvas::show  [ui/canvas]
+        -> ui::shell::Shell::top_bar  [ui/shell]
+        -> ui::shell::Shell::sidebar  [ui/shell]
+        -> ui::shell::Shell::inspector  [ui/shell]
+        -> ui::shell::Shell::log_panel  [ui/shell]
+  [ui/canvas]
+    + ui::canvas::Canvas::new                      src/ui/canvas.rs:41
+    + ui::canvas::Canvas::request_fit              src/ui/canvas.rs:50
+    + ui::canvas::Canvas::show                     src/ui/canvas.rs:54
+        -> ui::canvas::Canvas::fit
+        -> ui::canvas::Canvas::handle_camera
+        -> ui::canvas::Canvas::hit_test
+        -> ui::canvas::Canvas::draw_grid
+        -> ui::canvas::Canvas::draw_edge
+        -> ui::canvas::Canvas::draw_panels
+        -> ui::canvas::Canvas::draw_node
+        -> ui::canvas::Canvas::draw_tooltip
+    - ui::canvas::Canvas::fit                      src/ui/canvas.rs:171
+    - ui::canvas::Canvas::handle_camera            src/ui/canvas.rs:180
+    - ui::canvas::Canvas::to_screen                src/ui/canvas.rs:200
+    - ui::canvas::Canvas::node_rect                src/ui/canvas.rs:204
+        -> ui::canvas::Canvas::to_screen
+    - ui::canvas::Canvas::hit_test                 src/ui/canvas.rs:213
+        -> ui::canvas::Canvas::node_rect
+        -> ui::canvas::Canvas::edge_path
+        -> ui::canvas::distance_to_segment
+    - ui::canvas::Canvas::draw_grid                src/ui/canvas.rs:239
+    - ui::canvas::Canvas::edge_path                src/ui/canvas.rs:259
+        -> ui::canvas::Canvas::to_screen
+    - ui::canvas::Canvas::draw_edge                src/ui/canvas.rs:266
+        -> scene::Edge::total  [scene]
+        -> ui::canvas::Canvas::to_screen
+        -> ui::canvas::Canvas::to_screen
+        -> ui::canvas::Canvas::edge_path
+        -> ui::canvas::brighten
+        -> ui::theme::edge  [ui/theme]
+    - ui::canvas::Canvas::draw_panels              src/ui/canvas.rs:337
+        -> ui::canvas::Canvas::to_screen
+        -> ui::canvas::Canvas::to_screen
+        -> ui::theme::panel_frame  [ui/theme]
+    - ui::canvas::Canvas::draw_tags                src/ui/canvas.rs:361
+        -> ui::canvas::Canvas::to_screen
+        -> ui::canvas::Canvas::to_screen
+        -> λ@canvas.rs:367
+        -> λ@canvas.rs:367
+        -> λ@canvas.rs:367
+        -> ui::theme::tag  [ui/theme]
+    - λ@canvas.rs:367                              src/ui/canvas.rs:367
+    - ui::canvas::Canvas::tag_at                   src/ui/canvas.rs:387
+        -> ui::canvas::Canvas::to_screen
+        -> ui::canvas::Canvas::to_screen
+    - ui::canvas::Canvas::draw_node                src/ui/canvas.rs:401
+        -> scene::Node::tag_row  [scene]
+        -> ui::canvas::Canvas::node_rect
+        -> ui::canvas::Canvas::draw_tags
+        -> λ@canvas.rs:416
+        -> λ@canvas.rs:416
+        -> λ@canvas.rs:416
+        -> λ@canvas.rs:416
+        -> λ@canvas.rs:416
+        -> λ@canvas.rs:416
+        -> ui::canvas::elided
+        -> ui::canvas::elided
+        -> ui::canvas::brighten
+        -> ui::theme::node  [ui/theme]
+    - λ@canvas.rs:416                              src/ui/canvas.rs:416
+    - ui::canvas::Canvas::draw_tooltip             src/ui/canvas.rs:512
+        -> scene::EdgeStyle::label  [scene]
+        -> ui::canvas::Canvas::tag_at
+        -> ui::canvas::Canvas::tag_at
+        -> ui::canvas::open_hint
+        -> ui::theme::role_label  [ui/theme]
+    - ui::canvas::open_hint                        src/ui/canvas.rs:593
+    - ui::canvas::elided                           src/ui/canvas.rs:603
+    - ui::canvas::brighten                         src/ui/canvas.rs:620
+        -> λ@canvas.rs:621
+        -> λ@canvas.rs:621
+        -> λ@canvas.rs:621
+    - λ@canvas.rs:621                              src/ui/canvas.rs:621
+    - ui::canvas::distance_to_segment              src/ui/canvas.rs:625
+  [ui/intent]
+  [ui/shell]
+    + ui::shell::Shell::top_bar                    src/ui/shell.rs:34
+        -> ui::shell::status
+        -> ui::shell::view_menu
+    + ui::shell::Shell::sidebar                    src/ui/shell.rs:140
+        -> ui::shell::section_title
+        -> ui::shell::section_title
+    + ui::shell::Shell::inspector                  src/ui/shell.rs:236
+        -> scene::EdgeStyle::label  [scene]
+        -> ui::shell::details_list
+        -> ui::shell::legend
+        -> ui::theme::role_label  [ui/theme]
+    + ui::shell::Shell::log_panel                  src/ui/shell.rs:307
+        -> logging::recent  [logging]
+        -> logging::revision  [logging]
+        -> ui::shell::section_title
+    - ui::shell::section_title                     src/ui/shell.rs:351
+    - ui::shell::status                            src/ui/shell.rs:360
+    - ui::shell::details_list                      src/ui/shell.rs:412
+    - ui::shell::view_menu                         src/ui/shell.rs:468
+    - ui::shell::legend                            src/ui/shell.rs:514
+        -> scene::EdgeStyle::label  [scene]
+        -> ui::shell::section_title
+        -> ui::theme::node  [ui/theme]
+        -> ui::theme::edge  [ui/theme]
+        -> ui::theme::role_label  [ui/theme]
+        -> ui::theme::tag  [ui/theme]
+  [ui/theme]
+    - ui::theme::color                             src/ui/theme.rs:10
+    + ui::theme::node                              src/ui/theme.rs:50
+        -> palette::node  [palette]
+        -> ui::theme::color
+        -> ui::theme::color
+        -> ui::theme::color
+        -> ui::theme::color
+        -> ui::theme::color
+    + ui::theme::edge                              src/ui/theme.rs:64
+        -> palette::edge  [palette]
+        -> ui::theme::color
+    + ui::theme::role_label                        src/ui/theme.rs:73
+        -> palette::role_label  [palette]
+    + ui::theme::tag                               src/ui/theme.rs:78
+        -> palette::tag  [palette]
+        -> ui::theme::color
+        -> ui::theme::color
+        -> ui::theme::color
+    + ui::theme::panel_frame                       src/ui/theme.rs:84
+        -> ui::theme::color
+        -> ui::theme::color
+        -> ui::theme::color
+    + ui::theme::apply                             src/ui/theme.rs:90
+  [watcher]
+    + watcher::spawn                               src/watcher.rs:35
+        -> logging::write  [logging]
+        -> λ@watcher.rs:37
+        -> watcher::debounce
+        -> watcher::is_wsl_windows_drive
+    - λ@watcher.rs:37                              src/watcher.rs:37
+    - watcher::debounce                            src/watcher.rs:69
+        -> λ@main.rs:78  [(root)]  (callable object)
+        -> logging::write  [logging]
+    - watcher::is_wsl_windows_drive                src/watcher.rs:107
+

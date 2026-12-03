@@ -1,0 +1,35 @@
+[package]
+name = "callscope"
+version = "0.1.0"
+edition = "2024"
+description = "Static call-graph explorer for C++20 and Rust projects, organised by modules, with function-pointer tracking"
+license = "MIT"
+
+[dependencies]
+clang = { version = "2.1", features = ["clang_10_0", "runtime"] }
+clap = { version = "4.6", features = ["derive"] }
+crossbeam-channel = "0.5"
+epaint_default_fonts = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+notify = "9"
+resvg = "0.50"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shlex = "2"
+ra_ap_load-cargo = "0.0.349"
+ra_ap_project_model = "0.0.349"
+ra_ap_hir = "0.0.349"
+ra_ap_ide_db = "0.0.349"
+ra_ap_syntax = "0.0.349"
+ra_ap_vfs = "0.0.349"
+ra_ap_paths = "0.0.349"
+either = "1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+debug = false

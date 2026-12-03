@@ -1,0 +1,518 @@
+//! The graph thread: turns analysed programs and view requests into
+//! laid-out scenes for the UI.
+//!
+//! Module group:
+//! - `views`  decides what a view shows (nodes, edges, inspector details)
+//! - `layout` positions boxes and routes edges, knowing nothing else
+//! - `labels` finds free spots for the call-count labels on the routes
+//!
+//! This file runs the loop: it keeps the latest program and the latest
+//! request (view and options), rebuilds the scene whenever either changes,
+//! and forwards the analysis status (busy / failed) without rebuilding. It
+//! also places what is not laid out as a graph: the tags inside boxes and
+//! the utility modules and libraries in the corner.
+
+mod labels;
+mod layout;
+mod views;
+
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime};
+
+use crossbeam_channel::{Receiver, Sender, select};
+
+use crate::debug;
+use crate::model::{AnalysisEvent, Program};
+use crate::scene::{NodeRole, Panel, Request, Scene, Tag, ViewOptions, ViewRequest};
+
+/// Starts the graph thread. `notify` is called after every scene sent, so
+/// the UI can wake up.
+pub fn spawn(
+    analysis: Receiver<AnalysisEvent>,
+    requests: Receiver<Request>,
+    scenes: Sender<Arc<Scene>>,
+    notify: impl Fn() + Send + 'static,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("graph".into())
+        .spawn(move || {
+            let mut state = State::default();
+            send(&scenes, &notify, state.placeholder());
+            loop {
+                let mut changed = select! {
+                    recv(analysis) -> event => match event {
+                        Ok(event) => state.apply(event),
+                        Err(_) => return,
+                    },
+                    recv(requests) -> request => match request {
+                        Ok(request) => state.request(request),
+                        Err(_) => return,
+                    },
+                };
+                // Coalesce whatever else is already queued.
+                while let Ok(event) = analysis.try_recv() {
+                    changed = changed.max(state.apply(event));
+                }
+                while let Ok(request) = requests.try_recv() {
+                    changed = changed.max(state.request(request));
+                }
+                let scene = match changed {
+                    Change::Nothing => continue,
+                    Change::Status => state.restamp(),
+                    Change::Scene => state.rebuild(),
+                };
+                send(&scenes, &notify, scene);
+            }
+        })
+        .expect("spawn graph thread")
+}
+
+fn send(scenes: &Sender<Arc<Scene>>, notify: &impl Fn(), scene: Scene) {
+    if scenes.send(Arc::new(scene)).is_ok() {
+        notify();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    Nothing,
+    Status,
+    Scene,
+}
+
+#[derive(Default)]
+struct State {
+    program: Option<Arc<Program>>,
+    updated: Option<SystemTime>,
+    request: ViewRequest,
+    options: ViewOptions,
+    busy: Option<String>,
+    failure: Option<String>,
+    last: Option<Scene>,
+}
+
+impl State {
+    fn apply(&mut self, event: AnalysisEvent) -> Change {
+        match event {
+            AnalysisEvent::Started { reason } => {
+                self.busy = Some(reason);
+                Change::Status
+            }
+            AnalysisEvent::Finished(program) => {
+                self.program = Some(program);
+                self.updated = Some(SystemTime::now());
+                self.busy = None;
+                self.failure = None;
+                Change::Scene
+            }
+            AnalysisEvent::Failed(message) => {
+                self.busy = None;
+                self.failure = Some(message);
+                Change::Status
+            }
+        }
+    }
+
+    fn request(&mut self, request: Request) -> Change {
+        if request.view == self.request && request.options == self.options && self.last.is_some() {
+            return Change::Nothing;
+        }
+        self.request = request.view;
+        self.options = request.options;
+        Change::Scene
+    }
+
+    fn rebuild(&mut self) -> Scene {
+        let Some(program) = self.program.clone() else {
+            return self.placeholder();
+        };
+        let started = Instant::now();
+        let mut scene = compose(&program, &self.request, &self.options);
+        self.stamp(&mut scene);
+        debug!(
+            "scene '{}': {} nodes, {} edges in {:.1} ms",
+            scene.title,
+            scene.nodes.len(),
+            scene.edges.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        if scene.view != self.request {
+            debug!("request resolved to {:?}", scene.view);
+            self.request = scene.view.clone();
+        }
+        self.last = Some(scene.clone());
+        scene
+    }
+
+    /// The last scene with fresh status.
+    fn restamp(&mut self) -> Scene {
+        let mut scene = self.last.clone().unwrap_or_else(|| self.placeholder());
+        self.stamp(&mut scene);
+        scene
+    }
+
+    fn stamp(&self, scene: &mut Scene) {
+        scene.status.busy = self.busy.is_some();
+        scene.status.updated = self.updated;
+        scene.status.message = match (&self.busy, &self.failure) {
+            (Some(reason), _) => format!("analysing: {reason}"),
+            (None, Some(failure)) => format!("analysis failed: {failure}"),
+            (None, None) => String::new(),
+        };
+    }
+
+    fn placeholder(&self) -> Scene {
+        let mut scene = Scene {
+            view: self.request.clone(),
+            title: "callscope".into(),
+            description: "Waiting for the first analysis to finish.".into(),
+            ..Scene::default()
+        };
+        self.stamp(&mut scene);
+        if self.program.is_none() && self.failure.is_none() {
+            scene.status.busy = true;
+            if scene.status.message.is_empty() {
+                scene.status.message = "analysing…".into();
+            }
+        }
+        scene
+    }
+}
+
+/// Builds the view and lays it out. Used by the graph thread and for
+/// one-shot exports.
+///
+/// Every box of a view gets the same size (the largest one's), so boxes line
+/// up on the layout grid; each kind of call in an edge becomes its own strand
+/// running parallel to the others.
+pub fn compose(program: &Program, request: &ViewRequest, options: &ViewOptions) -> Scene {
+    let mut view = views::build(program, request, options);
+    let graph = view.corner_from;
+    let tag_row = if view.scene.nodes[..graph].iter().any(|n| !n.tags.is_empty()) {
+        views::TAG_ROW
+    } else {
+        0.0
+    };
+    let mut cell = view.scene.nodes[..graph]
+        .iter()
+        .fold([0.0f32, 0.0f32], |acc, n| {
+            [acc[0].max(n.size[0]), acc[1].max(n.size[1])]
+        });
+    cell[1] += tag_row;
+    for node in &mut view.scene.nodes[..graph] {
+        node.size = cell;
+    }
+    let blocks = view.scene.nodes[..graph]
+        .iter()
+        .zip(&view.placements)
+        .map(|(node, placement)| layout::Block {
+            size: node.size,
+            band: match placement.band {
+                views::Band::First => layout::Band::First,
+                views::Band::Middle => layout::Band::Middle,
+                views::Band::Last => layout::Band::Last,
+            },
+            order: placement.order,
+        })
+        .collect();
+    let input = layout::Input {
+        blocks,
+        edges: view.scene.edges.iter().map(|e| (e.from, e.to)).collect(),
+        flow: match view.direction {
+            views::Direction::TopDown => layout::Flow::Down,
+            views::Direction::LeftRight => layout::Flow::Right,
+        },
+    };
+    let output = layout::layout(&input);
+    crate::debug!(
+        "layout '{}': {} crossings drawn, {} in the layer order",
+        view.scene.title,
+        layout::count_crossings(&output.routes),
+        output.crossings
+    );
+    let mut scene = view.scene;
+    for (node, center) in scene.nodes.iter_mut().zip(output.centers) {
+        node.center = center;
+    }
+    for (edge, route) in scene.edges.iter_mut().zip(output.routes) {
+        let count = edge.strands.len() as f32;
+        for (k, strand) in edge.strands.iter_mut().enumerate() {
+            let offset = (k as f32 - (count - 1.0) / 2.0) * STRAND_SPACING;
+            strand.points = layout::parallel(&route, offset);
+        }
+        edge.points = route;
+    }
+    let sizes: Vec<Option<[f32; 2]>> = scene
+        .edges
+        .iter()
+        .map(|e| (e.total() > 1).then(|| labels::size(e.total().to_string().len())))
+        .collect();
+    let boxes: Vec<[f32; 4]> = scene.nodes[..graph]
+        .iter()
+        .map(|n| {
+            let [w, h] = n.size;
+            [
+                n.center[0] - w / 2.0,
+                n.center[1] - h / 2.0,
+                n.center[0] + w / 2.0,
+                n.center[1] + h / 2.0,
+            ]
+        })
+        .collect();
+    let routes: Vec<Vec<[f32; 2]>> = scene.edges.iter().map(|e| e.points.clone()).collect();
+    for (edge, label) in scene
+        .edges
+        .iter_mut()
+        .zip(labels::place(&routes, &sizes, &boxes))
+    {
+        edge.label = label;
+    }
+    for node in &mut scene.nodes[..graph] {
+        place_tags(node);
+    }
+    scene.tag_row = tag_row;
+    scene.size = place_corner(&mut scene, graph, output.size);
+    scene
+}
+
+/// Tags go in a row along the bottom of their box, left to right; a "+N"
+/// tag stands in for those that do not fit.
+fn place_tags(node: &mut crate::scene::Node) {
+    if node.tags.is_empty() {
+        return;
+    }
+    let [w, h] = node.size;
+    let left = node.center[0] - w / 2.0 + 12.0;
+    let right = node.center[0] + w / 2.0 - 8.0;
+    let bottom = node.center[1] + h / 2.0 - 5.0;
+    let top = bottom - views::TAG_HEIGHT;
+    let tags = std::mem::take(&mut node.tags);
+    let mut placed: Vec<Tag> = Vec::new();
+    let mut x = left;
+    for (i, tag) in tags.iter().enumerate() {
+        let width = views::tag_width(&tag.label);
+        if x + width <= right {
+            placed.push(Tag {
+                rect: [x, top, x + width, bottom],
+                ..tag.clone()
+            });
+            x += width + views::TAG_GAP;
+            continue;
+        }
+        // Make room for "+N" by taking back tags until it fits.
+        let mut hidden = tags.len() - i;
+        loop {
+            let label = format!("+{hidden}");
+            let width = views::tag_width(&label);
+            let start = placed.last().map_or(left, |t| t.rect[2] + views::TAG_GAP);
+            if start + width <= right || placed.is_empty() {
+                let rest: Vec<&str> = tags[tags.len() - hidden..]
+                    .iter()
+                    .map(|t| t.label.as_str())
+                    .collect();
+                placed.push(Tag {
+                    label,
+                    kind: tags[tags.len() - hidden].kind,
+                    tooltip: format!("also: {}", rest.join(", ")),
+                    rect: [start, top, start + width, bottom],
+                });
+                break;
+            }
+            placed.pop();
+            hidden += 1;
+        }
+        break;
+    }
+    node.tags = placed;
+}
+
+/// Puts the utility modules and libraries (nodes from `from` on) into framed
+/// panels to the right of the graph, top-aligned. A panel that would reach
+/// below the graph wraps into more columns. Returns the scene size.
+fn place_corner(scene: &mut Scene, from: usize, graph_size: [f32; 2]) -> [f32; 2] {
+    const PAD: f32 = 14.0;
+    const TITLE: f32 = 26.0;
+    const GAP: f32 = 8.0;
+    const MARGIN: f32 = 40.0;
+    if from == scene.nodes.len() {
+        return graph_size;
+    }
+    let width = scene.nodes[from..]
+        .iter()
+        .map(|n| n.size[0])
+        .fold(0.0, f32::max);
+    let height = scene.nodes[from..]
+        .iter()
+        .map(|n| n.size[1])
+        .fold(0.0, f32::max);
+    let x = graph_size[0];
+    let mut y = MARGIN;
+    let mut right = x;
+    for (role, title) in [
+        (NodeRole::Utility, "Utility modules"),
+        (NodeRole::Library, "Libraries"),
+    ] {
+        let members: Vec<usize> = (from..scene.nodes.len())
+            .filter(|&i| scene.nodes[i].role == role)
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let room = graph_size[1] - MARGIN - y - TITLE - PAD;
+        let rows = ((room + GAP) / (height + GAP)).floor().max(4.0) as usize;
+        let rows = rows.min(members.len());
+        let columns = members.len().div_ceil(rows);
+        let bottom = y + TITLE + rows as f32 * (height + GAP) - GAP + PAD;
+        let panel_right = x + columns as f32 * (width + GAP) - GAP + 2.0 * PAD;
+        scene.panels.push(Panel {
+            title: title.to_string(),
+            rect: [x, y, panel_right, bottom],
+        });
+        for (k, &i) in members.iter().enumerate() {
+            let (column, row) = (k / rows, k % rows);
+            let node = &mut scene.nodes[i];
+            node.size = [width, height];
+            node.center = [
+                x + PAD + column as f32 * (width + GAP) + width / 2.0,
+                y + TITLE + row as f32 * (height + GAP) + height / 2.0,
+            ];
+        }
+        right = right.max(panel_right);
+        y = bottom + 18.0;
+    }
+    [right + MARGIN, graph_size[1].max(y - 18.0 + MARGIN)]
+}
+
+/// Distance between the parallel strands of one edge.
+const STRAND_SPACING: f32 = 3.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{LibraryTags, TagKind};
+    use std::path::Path;
+
+    fn sample(name: &str) -> Program {
+        let settings = crate::analysis::Settings {
+            root: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("examples")
+                .join(name),
+            compile_commands: None,
+            extra_args: Vec::new(),
+            exclude: Vec::new(),
+        };
+        crate::analysis::analyze_once(&settings).expect("the sample analyses")
+    }
+
+    #[test]
+    fn utility_modules_become_tags_and_move_to_the_corner() {
+        let program = sample("kiln");
+        let options = ViewOptions {
+            utilities: ["log".to_string()].into(),
+            libraries: LibraryTags::None,
+        };
+        let scene = compose(&program, &ViewRequest::Overview, &options);
+        let log = scene
+            .nodes
+            .iter()
+            .position(|n| n.key == "u:log")
+            .expect("log in the corner");
+        assert!(scene.nodes[log].in_corner());
+        assert!(
+            !scene.nodes.iter().any(|n| n.key == "m:log"),
+            "log is not a graph box"
+        );
+        assert!(
+            scene.edges.iter().all(|e| e.from != log && e.to != log),
+            "no arrows to a utility module"
+        );
+        let root = scene
+            .nodes
+            .iter()
+            .find(|n| n.key == "m:")
+            .expect("crate root");
+        assert!(
+            root.tags
+                .iter()
+                .any(|t| t.label == "log" && t.kind == TagKind::Utility)
+        );
+        // Tags lie inside their box, in the strip kept for them.
+        for node in scene.nodes.iter().filter(|n| !n.tags.is_empty()) {
+            let bottom = node.center[1] + node.size[1] / 2.0;
+            for tag in &node.tags {
+                assert!(tag.rect[3] <= bottom && tag.rect[1] >= bottom - scene.tag_row);
+                assert!(tag.rect[0] >= node.center[0] - node.size[0] / 2.0);
+                assert!(tag.rect[2] <= node.center[0] + node.size[0] / 2.0);
+            }
+        }
+        // The corner panel sits right of every graph box.
+        let panel = &scene.panels[0];
+        assert!(
+            scene
+                .nodes
+                .iter()
+                .filter(|n| !n.in_corner())
+                .all(|n| n.center[0] + n.size[0] / 2.0 <= panel.rect[0])
+        );
+
+        // Viewing the utility module itself shows it normally.
+        let own = compose(
+            &program,
+            &ViewRequest::Module {
+                path: "log".into(),
+                focus: None,
+            },
+            &options,
+        );
+        assert!(
+            own.nodes
+                .iter()
+                .any(|n| n.title == "log::write" && !n.in_corner())
+        );
+    }
+
+    #[test]
+    fn libraries_are_tags_without_arrows() {
+        let program = sample("hearth");
+        let app = program.module_by_path("app").expect("app");
+        let threads = program
+            .libraries
+            .iter()
+            .position(|l| l == "Threads")
+            .expect("Threads (find_package)");
+        assert!(program.library_calls.iter().any(|c| c.library == threads
+            && program.functions[c.caller].module == app
+            && c.function == "pthread_self"));
+        let added = ViewOptions::default();
+        let scene = compose(&program, &ViewRequest::Overview, &added);
+        let app_box = scene
+            .nodes
+            .iter()
+            .find(|n| n.key == "m:app")
+            .expect("app box");
+        let labels: Vec<&str> = app_box.tags.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Threads"],
+            "std and libc only with --libraries all"
+        );
+        assert!(
+            scene
+                .nodes
+                .iter()
+                .any(|n| n.key == "l:Threads" && n.in_corner())
+        );
+        let all = ViewOptions {
+            libraries: LibraryTags::All,
+            ..ViewOptions::default()
+        };
+        let scene = compose(&program, &ViewRequest::Overview, &all);
+        let app_box = scene
+            .nodes
+            .iter()
+            .find(|n| n.key == "m:app")
+            .expect("app box");
+        assert!(app_box.tags.iter().any(|t| t.label == "std"));
+    }
+}
