@@ -1,0 +1,197 @@
+# How ruscal works
+
+ruscal reads a project, turns it into a program model of functions, calls and
+function values, builds a view of that model, lays it out and draws it. This
+document follows that path through the code.
+
+## Threads
+
+ruscal runs four threads:
+
+1. The watcher collects file events and sends batches of changed files.
+2. The analysis thread owns libclang and rust-analyzer. It turns each batch
+   into a `model::Program`.
+3. The graph thread turns the latest program and the latest request into a
+   laid-out `scene::Scene`.
+4. The window runs on the main thread. It draws scenes and sends requests,
+   each naming a view and its options.
+
+Parsing never blocks layout, and layout never blocks drawing.
+
+## Modules
+
+The modules talk only through two plain-data contracts, `model` and `scene`.
+
+| Module | Job | Uses |
+|---|---|---|
+| `main` | wiring. It enters each module once, in order | all |
+| `cli` | turns command-line arguments into plain values | none |
+| `logging` | log records to stderr, a file and a ring buffer for the window | none |
+| `model` | contract from analysis to graph: modules, functions, calls, slots, flows, library calls | none |
+| `scene` | contract between graph and window: requests, boxes, edges, tags, panels, inspector text | none |
+| `watcher` | debounced batches of changed files, from inotify or polling | logging |
+| `analysis/` | turns a C++ or Rust project into a `model::Program` | model, logging |
+| `graph/` | turns a program and a request into a `scene::Scene` | model, scene, logging |
+| `ui/` | the window | scene, palette, logging |
+| `palette` | colours, independent of any renderer | scene |
+| `export/` | writes a scene as `.drawio.svg` or `.drawio.png` | scene, palette |
+| `launcher` | opens a file location in an editor | none |
+| `report` | the text of `--report` | model |
+
+A module group has parts that make sense alone. Its `mod.rs` puts them in
+sequence.
+
+- `analysis/`: `project` finds the C++ files with their compiler flags and the
+  Cargo manifest. `extract` turns C++ into facts and is the only user of
+  libclang. `rust` turns Rust into facts and is the only user of
+  rust-analyzer. `link` merges the facts and calls `points_to`, a solver over
+  integers that knows neither language. `facts` is the vocabulary between
+  them.
+- `graph/`: `views` decides what a view shows. `layout` places boxes and routes
+  edges. `labels` places the call counts. `mod.rs` runs the loop and places the
+  tags and the corner panels.
+- `export/`: `drawio` writes draw.io XML, `svg` draws the scene, and `png`
+  renders the SVG with resvg and embeds the diagram.
+- `ui/`: `theme` converts the palette for egui, `shell` draws the panels and
+  `canvas` draws the graph. Both return intents, which `mod.rs` applies.
+
+## C++ analysis
+
+libclang parses each translation unit. ruscal walks only declarations in files
+under the project root.
+
+A function belongs to the directory of the file that defines it. With
+parallel `include/` and `src/` trees, `include/net` and `src/net` form one
+module. A function is public when it is declared in a header, has external
+linkage, is outside `detail`, `internal` and `impl` namespaces, and is a
+public member if it is a member. Everything else is internal.
+
+| Call kind | Example | Resolved to |
+|---|---|---|
+| direct | `bus.publish(e)` | the callee. `make_unique<T>()` counts as a call to a constructor of `T` |
+| virtual | `device->update(dt)` | the method and its overrides |
+| function pointer | `task.run(ctx)`, `get_handler()(x)` | the functions that can reach the callee |
+| member pointer | `(dev->*rule.then)()` | those functions and their overrides |
+| callable | `std::function`, a template parameter, `std::invoke` | the functions that can reach the callable |
+| dependent | an unresolved call in a template | every project overload with that name |
+
+After a change, ruscal parses only the translation units that include a
+changed file. Editing one source file takes about half a second.
+
+## Rust analysis
+
+A `Cargo.toml` in the root makes ruscal load the workspace with
+rust-analyzer's library crates, which resolve names and types and expand
+macros. The walk records the same facts as the C++ side.
+
+Modules are Rust modules: `src/graph/layout.rs` is `graph/layout`. A function
+is public when it is visible outside its own module.
+
+| Call kind | Example | Resolved to |
+|---|---|---|
+| direct | `bus.publish(e)`, `opt.map(strip)` | the callee |
+| direct, closure | `let f = \|x\| …; f(1)` | that closure, which has a type of its own |
+| virtual | `job.run(ctx)` on `dyn Job` | the trait method and every implementation |
+| generic | `job.run(ctx)` with `J: Job` | every implementation |
+| function pointer | `(step.action)(ctx)` | the functions that can reach the callee |
+| callable | `Box<dyn Fn>`, `F: Fn` | the functions that can reach the callable |
+
+A closure that is stored, returned or passed to project code becomes a
+function of its own, shown as λ. A closure passed straight to library code,
+such as an iterator adapter or `thread::spawn`, stays part of its function.
+ruscal leaves out `#[cfg(test)]` code. It does not run procedural macros or
+build scripts.
+
+The workspace stays loaded between runs. The first analysis of ruscal's own
+code takes about 15 seconds, and later edits take 0.5 to 2 seconds.
+
+![Function values in the Rust sample](docs/rust-pointers.png)
+
+## Function-pointer tracking
+
+`points_to` is a flow-insensitive points-to analysis in the style of Andersen,
+restricted to function values.
+
+1. Slots hold function values: variables, parameters, return values and
+   fields. A field is one slot for all objects of its type.
+2. Sources create function values: `&f`, closures and lambdas.
+3. Flows connect slots: assignment, initialisation, argument passing,
+   `return`, loops and patterns. Containers pass values through, so whatever
+   goes into `push_back` or `push` comes back out of iteration.
+4. The solver propagates values until nothing changes. An indirect call site
+   is a slot too, so a callback passed through another indirect call is still
+   found.
+
+A call site lists every function that may arrive there. In both samples, each
+indirect call lists only functions that can arrive there.
+
+## Libraries and utility modules
+
+Each call into code outside the project records only the library name.
+
+- C++ uses the header of the callee. The standard library is `std`, C and
+  POSIX headers are `libc`, and other headers take their include directory's
+  name. A matching `find_package` name from the project's CMake files wins, so
+  `pthread.h` becomes `Threads`.
+- Rust uses the crate, named after the direct dependency it comes through. The
+  standard library crates are all `std`.
+
+The graph thread treats utility modules and libraries alike. It removes their
+arrows, adds a tag to each caller, and lists them in panels to the right of
+the graph.
+
+## Layout
+
+The layout picks an order with few crossings and draws no more than that order
+needs.
+
+1. Layers. Each box goes into a layer by its longest call path. Long edges get
+   invisible waypoints.
+2. Order. Barycentre and median sweeps from two starting orders, followed by
+   neighbour swaps, keep the order with the fewest crossings.
+3. Placement. The Brandes-Köpf method lines each box up with the median of its
+   neighbours, so call chains are straight.
+4. Routing. Edges bend only at right angles. Edge ends on a box follow the
+   order of their far ends. Horizontal pieces between two layers run on tracks
+   12 pixels apart, ordered so that no pair crosses when it can avoid it.
+
+A test over 3,000 random graphs checks that routing adds no crossing.
+
+## draw.io export
+
+The SVG keeps the diagram in the `content` attribute of its root element. The
+PNG keeps it in a `tEXt` chunk named `mxfile`. Connectors are written with one
+waypoint per inner segment, the form draw.io uses for orthogonal connectors,
+so they stay orthogonal when boxes move. Tags are child shapes of their box.
+
+## Sample projects
+
+`examples/hearth` is a C++ home-automation controller. Its cases include
+virtual dispatch, a C function pointer with a `void*` context, `std::function`
+in a map of vectors, a designated-initialiser table of pointers, a pointer to
+a virtual member function, an `extern "C"` callback, a constrained template,
+`std::invoke`, static initialisation and a `find_package(Threads)` library.
+
+`examples/kiln` is a Rust build runner. Its cases include `dyn Trait` and
+generic dispatch, a trait default method, `Box<dyn Fn>` in a map of vectors,
+function pointers pushed through a `&mut Vec`, a static table of `fn`
+pointers, a returned function pointer, closures in generic parameters and
+struct fields, calls inside a macro and test code.
+
+`cargo test` checks that both samples resolve every indirect call to the right
+functions. `docs/examples/` holds draw.io exports of both samples and of
+ruscal's own code, and `docs/ruscal-report.txt` is the `--report` output for
+ruscal itself.
+
+## Development
+
+```bash
+cargo test                                   # analysis, layout, export and both samples
+cargo test stress -- --ignored --nocapture   # layout on 3,000 random graphs
+cargo clippy
+```
+
+The rust-analyzer crates are pinned to 0.0.349, the newest release that builds
+with Rust 1.95 to 1.97. `Cargo.lock` pins their `salsa` dependency to 0.28.2,
+because later 0.28 releases do not compile with them. After `cargo update`,
+run `cargo update -p salsa -p salsa-macros -p salsa-macro-rules --precise 0.28.2`.

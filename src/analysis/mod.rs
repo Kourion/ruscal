@@ -331,6 +331,92 @@ mod tests {
     }
 
     #[test]
+    fn cpp_function_values_reach_their_call_sites() {
+        let settings = Settings {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hearth"),
+            compile_commands: None,
+            extra_args: Vec::new(),
+            exclude: Vec::new(),
+        };
+        let program = analyze_once(&settings).expect("the C++ sample analyses");
+        let sites: BTreeMap<&str, BTreeSet<&str>> = program
+            .indirect_sites
+            .iter()
+            .map(|site| {
+                let targets = site
+                    .targets
+                    .iter()
+                    .map(|&t| program.functions[t].qualified.as_str())
+                    .collect();
+                (site.text.as_str(), targets)
+            })
+            .collect();
+        let expected: &[(&str, &[&str])] = &[
+            (
+                "step(*this)",
+                &[
+                    "app::Controller::step_load_devices",
+                    "app::Controller::step_install_rules",
+                    "app::Controller::step_wire_events",
+                ],
+            ),
+            (
+                "handler(event)",
+                &[
+                    "λ@controller.cpp:91",
+                    "λ@controller.cpp:92",
+                    "λ@controller.cpp:93",
+                ],
+            ),
+            (
+                "task.run(task.context)",
+                &["λ@controller.cpp:97", "app::Controller::on_tick"],
+            ),
+            (
+                "factory(name)",
+                &["devices::make_lamp", "devices::make_thermostat"],
+            ),
+            (
+                "sensor_()",
+                &["λ@controller.cpp:71", "devices::default_sensor"],
+            ),
+            (
+                "t->on_message(message.c_str(),t->user)",
+                &["app::Controller::on_message"],
+            ),
+            (
+                "rule.when(reading)",
+                &["rules::too_cold", "rules::too_hot", "rules::always"],
+            ),
+            (
+                "resolve_(rule.device,user_)",
+                &["app::Controller::resolve_device"],
+            ),
+            (
+                "(device->*rule.then)()",
+                &[
+                    "devices::Lamp::turn_on",
+                    "devices::Lamp::turn_off",
+                    "devices::Thermostat::turn_on",
+                    "devices::Thermostat::turn_off",
+                ],
+            ),
+            ("f(a)", &["λ@thermostat.cpp:26"]),
+            ("f(b)", &["λ@thermostat.cpp:26"]),
+            ("f(a+i*h)", &["λ@thermostat.cpp:26"]),
+            ("std::invoke(f,i)", &["λ@controller.cpp:148"]),
+        ];
+        assert_eq!(sites.len(), expected.len(), "{sites:?}");
+        for (text, targets) in expected {
+            let found = sites
+                .get(text)
+                .unwrap_or_else(|| panic!("no site {text}: {sites:?}"));
+            let wanted: BTreeSet<&str> = targets.iter().copied().collect();
+            assert_eq!(found, &wanted, "{text}");
+        }
+    }
+
+    #[test]
     fn rust_dispatch_and_modules() {
         let (program, _) = rust_sample();
         let calls = |caller: &str, kind: model::CallKind| -> BTreeSet<String> {
