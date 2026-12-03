@@ -57,8 +57,10 @@ sequence.
 
 ## C++ analysis
 
-libclang parses each translation unit. ruscal walks only declarations in files
-under the project root.
+libclang parses each translation unit. Sources end in `.cpp`, `.cc`, `.cxx`,
+`.c++`, `.cp` or `.C`, and headers in `.h`, `.hh`, `.hpp`, `.hxx`, `.h++`,
+`.ipp`, `.inl`, `.tpp` or `.tcc`. ruscal walks only declarations in files under
+the project root.
 
 A function belongs to the directory of the file that defines it. In a split
 layout, with `include/` and `src/` at the root, `include/net` and `src/net`
@@ -186,7 +188,9 @@ module's public headers are in `include/<module>`, its sources in
 `void devices::Lamp::turn_on()`, instead of opening a namespace block, and a
 few helpers stay in anonymous namespaces. A test checks that every view of
 both versions shows the same boxes and arrows: the overview, each module, the
-pointer view, each function in focus and each indirect call.
+pointer view, each function in focus and each indirect call. A second test
+copies the split sample with `.cc` sources and `.h` headers and checks the same
+for that copy.
 
 `examples/kiln` is a Rust build runner. Its cases include `dyn Trait` and
 generic dispatch, a trait default method, `Box<dyn Fn>` in a map of vectors,

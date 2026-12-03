@@ -30,7 +30,8 @@ The first build takes a few minutes.
 ```
 
 ruscal reads `compile_commands.json` for C++ when the project has one, and
-`Cargo.toml` for Rust. A C++ module is a directory. ruscal also understands the
+`Cargo.toml` for Rust. C++ sources can end in `.cpp`, `.cc` or `.cxx`, and
+headers in `.h`, `.hpp` or `.hh`. A C++ module is a directory. ruscal also understands the
 split layout with public headers in `include/<module>`, sources in
 `src/<module>` and private headers in `src/<module>/include`. Try the C++
 sample in `examples/hearth`, the same program in the split layout in

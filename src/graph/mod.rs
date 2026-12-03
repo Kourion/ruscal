@@ -394,10 +394,16 @@ mod tests {
     use std::path::Path;
 
     fn sample(name: &str) -> Program {
-        let settings = crate::analysis::Settings {
-            root: Path::new(env!("CARGO_MANIFEST_DIR"))
+        sample_at(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("examples")
                 .join(name),
+        )
+    }
+
+    fn sample_at(root: &Path) -> Program {
+        let settings = crate::analysis::Settings {
+            root: root.to_path_buf(),
             compile_commands: None,
             extra_args: Vec::new(),
             exclude: Vec::new(),
@@ -508,22 +514,27 @@ mod tests {
         (nodes, edges)
     }
 
-    #[test]
-    fn split_layout_gives_the_same_graphs() {
-        let original = sample("hearth");
-        let split = sample("hearth-split");
+    /// Checks that every view of `other` shows what the same view of
+    /// `original` shows: the overview, each module, the pointer view, each
+    /// named function in focus and each indirect call. `rename` turns names
+    /// in `other` into `original`'s spelling.
+    fn assert_same_graphs(original: &Program, other: &Program, rename: &dyn Fn(&str) -> String) {
         let options = ViewOptions::default();
         let same = |a: &ViewRequest, b: &ViewRequest| {
-            let (left, right) = (
-                compose(&original, a, &options),
-                compose(&split, b, &options),
+            let left = shape(&compose(original, a, &options));
+            let (nodes, edges) = shape(&compose(other, b, &options));
+            let mut right = (
+                nodes.iter().map(|n| rename(n)).collect::<Vec<_>>(),
+                edges.iter().map(|e| rename(e)).collect::<Vec<_>>(),
             );
-            assert_eq!(shape(&left), shape(&right), "{a:?}");
-            assert!(!left.nodes.is_empty(), "{a:?} is empty");
+            right.0.sort();
+            right.1.sort();
+            assert_eq!(left, right, "{a:?}");
+            assert!(!left.0.is_empty(), "{a:?} is empty");
         };
         let paths: Vec<&str> = original.modules.iter().map(|m| m.path.as_str()).collect();
-        let split_paths: Vec<&str> = split.modules.iter().map(|m| m.path.as_str()).collect();
-        assert_eq!(paths, split_paths);
+        let other_paths: Vec<&str> = other.modules.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, other_paths);
 
         let mut views = vec![ViewRequest::Overview, ViewRequest::Pointers { focus: None }];
         views.extend(paths.iter().map(|p| ViewRequest::Module {
@@ -542,10 +553,10 @@ mod tests {
         {
             // The signature tells overloads apart; a static initialiser's
             // names its file, whose path differs.
-            let named: Vec<_> = split
+            let named: Vec<_> = other
                 .functions
                 .iter()
-                .filter(|g| g.qualified == f.qualified)
+                .filter(|g| rename(&g.qualified) == f.qualified)
                 .collect();
             let g = match named.as_slice() {
                 [only] => *only,
@@ -569,7 +580,7 @@ mod tests {
         }
         // Everything that reaches each indirect call.
         for site in &original.indirect_sites {
-            let other = split
+            let theirs = other
                 .indirect_sites
                 .iter()
                 .find(|s| s.text == site.text)
@@ -579,11 +590,77 @@ mod tests {
                     focus: Some(original.slots[site.slot].key.clone()),
                 },
                 &ViewRequest::Pointers {
-                    focus: Some(split.slots[other.slot].key.clone()),
+                    focus: Some(other.slots[theirs.slot].key.clone()),
                 },
             );
         }
         assert!(focused > 60, "{focused} functions compared");
+    }
+
+    #[test]
+    fn split_layout_gives_the_same_graphs() {
+        assert_same_graphs(&sample("hearth"), &sample("hearth-split"), &|s| {
+            s.to_string()
+        });
+    }
+
+    /// A copy of a sample in a temporary directory, with `.cc` sources and
+    /// `.h` headers instead of `.cpp` and `.hpp`, and its includes changed to
+    /// match.
+    fn renamed_copy(name: &str) -> std::path::PathBuf {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(name);
+        let to =
+            std::env::temp_dir().join(format!("ruscal-test-{name}-cc-h-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&to);
+        let mut stack = vec![from.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("readable sample").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if entry.file_name() != "build" {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                let relative = path.strip_prefix(&from).expect("inside the sample");
+                let target = match path.extension().and_then(|e| e.to_str()) {
+                    Some("cpp") => to.join(relative).with_extension("cc"),
+                    Some("hpp") => to.join(relative).with_extension("h"),
+                    _ => to.join(relative),
+                };
+                std::fs::create_dir_all(target.parent().expect("has a parent")).expect("writable");
+                let text = std::fs::read_to_string(&path).expect("text file");
+                std::fs::write(&target, text.replace(".hpp\"", ".h\"")).expect("writable");
+            }
+        }
+        to
+    }
+
+    #[test]
+    fn cc_sources_and_h_headers_give_the_same_graphs() {
+        let root = renamed_copy("hearth-split");
+        let program = sample_at(&root);
+        let mut stack = vec![root.clone()];
+        let mut extensions = std::collections::BTreeSet::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("readable copy").flatten() {
+                if entry.path().is_dir() {
+                    stack.push(entry.path());
+                } else if let Some(ext) = entry.path().extension() {
+                    extensions.insert(ext.to_string_lossy().to_string());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            extensions,
+            ["cc", "h", "txt"].map(String::from).into(),
+            "only .cc and .h sources"
+        );
+        // Only a static initialiser's name mentions its file.
+        assert_same_graphs(&sample("hearth"), &program, &|s| s.replace(".cc", ".cpp"));
     }
 
     #[test]

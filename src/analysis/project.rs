@@ -335,6 +335,9 @@ mod tests {
     fn classifies_files() {
         assert!(is_source(Path::new("a/b.cpp")));
         assert!(is_header(Path::new("a/b.hpp")));
+        assert!(is_source(Path::new("a/b.cc")));
+        assert!(is_header(Path::new("a/b.h")));
+        assert!(is_relevant(Path::new("a/b.cc")) && is_relevant(Path::new("a/b.h")));
         assert!(!is_relevant(Path::new("a/b.txt")));
         assert!(is_relevant(Path::new("build/compile_commands.json")));
         assert!(is_skipped_dir(".git", &[]));
