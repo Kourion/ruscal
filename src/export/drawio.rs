@@ -96,7 +96,7 @@ pub fn mxfile(scene: &Scene) -> String {
         }
     }
     format!(
-        r#"<mxfile host="callscope" agent="callscope {version}" type="device"><diagram id="callscope" name="{name}"><mxGraphModel dx="0" dy="0" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="0" pageScale="1" pageWidth="{w}" pageHeight="{h}" math="0" shadow="0" background="{bg}"><root><mxCell id="0"/><mxCell id="1" parent="0"/>{cells}</root></mxGraphModel></diagram></mxfile>"#,
+        r#"<mxfile host="ruscal" agent="ruscal {version}" type="device"><diagram id="ruscal" name="{name}"><mxGraphModel dx="0" dy="0" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="0" pageScale="1" pageWidth="{w}" pageHeight="{h}" math="0" shadow="0" background="{bg}"><root><mxCell id="0"/><mxCell id="1" parent="0"/>{cells}</root></mxGraphModel></diagram></mxfile>"#,
         version = env!("CARGO_PKG_VERSION"),
         name = xml_escape(&scene.title),
         w = round(width),

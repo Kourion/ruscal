@@ -1,4 +1,4 @@
-//! kiln: a tiny build runner. Every part exercises one case callscope's Rust
+//! kiln: a tiny build runner. Every part exercises one case ruscal's Rust
 //! analysis has to get right; the README lists them.
 
 #[macro_use]

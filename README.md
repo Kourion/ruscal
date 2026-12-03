@@ -1,14 +1,14 @@
 # ruscal
 
-ruscal holds callscope, a static call-graph explorer for C++20 and Rust
-projects. callscope is written in Rust.
+ruscal is a static call-graph explorer for C++20 and Rust projects, written in
+Rust.
 
 gprof measures where time goes, but its call graph is a long list of text.
-callscope draws the call structure and groups it the way the code is grouped.
+ruscal draws the call structure and groups it the way the code is grouped.
 A module is a directory in C++ and a Rust module in Rust. The overview shows
 which modules call which. Each module opens into its public functions, its
 internal functions and the calls that leave the module, with the kind of each
-call. callscope resolves calls through function pointers, member-function
+call. ruscal resolves calls through function pointers, member-function
 pointers, `std::function`, closures, `dyn Fn` and template or generic
 parameters by tracking where function values flow. The graph updates while you
 edit, and every view exports to draw.io as an editable diagram.
@@ -21,7 +21,7 @@ The screenshots show the C++ sample project in `examples/hearth`.
 
 ## Build and run on WSL
 
-callscope targets Ubuntu 26.04 under WSL.
+ruscal targets Ubuntu 26.04 under WSL.
 
 ```bash
 # Rust 1.95 or newer. The distribution's rustc can be older.
@@ -38,15 +38,15 @@ sudo apt install libgl1 libegl1 libxkbcommon-x11-0 libwayland-client0 \
                  libwayland-egl1 libx11-6 libxcursor1 libxrandr2 libxi6
 
 cargo build --release
-./target/release/callscope examples/hearth
+./target/release/ruscal examples/hearth
 ```
 
-The first build takes several minutes because callscope compiles
+The first build takes several minutes because ruscal compiles
 rust-analyzer's crates into itself. The binary links only against libc. It
 loads libclang, OpenGL, X11 and Wayland at run time, so the build needs no
 `-dev` packages.
 
-If callscope reports that it cannot find libclang, set `LIBCLANG_PATH` to the
+If ruscal reports that it cannot find libclang, set `LIBCLANG_PATH` to the
 directory that holds `libclang.so`, for example
 `LIBCLANG_PATH=/usr/lib/llvm-21/lib`. If the window stays black on an older
 WSLg, `LIBGL_ALWAYS_SOFTWARE=1` switches to Mesa's software renderer.
@@ -59,7 +59,7 @@ would not touch the analysis or the layout.
 ## Command line
 
 ```
-callscope [ROOT] [options]
+ruscal [ROOT] [options]
 
   --compile-commands FILE  compilation database. Default: ROOT/compile_commands.json or
                            ROOT/build/compile_commands.json, else -std=c++20 -IROOT
@@ -82,21 +82,21 @@ callscope [ROOT] [options]
   --log-file FILE
 ```
 
-callscope decides the project kind from ROOT. C++ sources make it a C++
+ruscal decides the project kind from ROOT. C++ sources make it a C++
 project, and a `Cargo.toml` makes it a Rust project. A root with both gets both
 analyses.
 
 ```bash
-callscope ~/src/project                                   # the whole project
-callscope ~/src/project --open "module:core#core::Scheduler::tick"
-callscope ~/src/project --open "pointers#core/scheduler.cpp:22"
-callscope ~/src/project --report > callgraph.txt          # no window
-callscope ~/src/project --open module:core --export core.drawio.svg
-callscope . --exclude examples --utility logging          # callscope itself, logging as tags
+ruscal ~/src/project                                   # the whole project
+ruscal ~/src/project --open "module:core#core::Scheduler::tick"
+ruscal ~/src/project --open "pointers#core/scheduler.cpp:22"
+ruscal ~/src/project --report > callgraph.txt          # no window
+ruscal ~/src/project --open module:core --export core.drawio.svg
+ruscal . --exclude examples --utility logging          # ruscal itself, logging as tags
 ```
 
 Windows programs that change files under `/mnt/c/` cause no inotify events
-inside WSL. callscope detects such paths and polls once a second instead. A
+inside WSL. ruscal detects such paths and polls once a second instead. A
 project in the Linux file system is faster to analyse and to watch.
 
 ## Views
@@ -129,7 +129,7 @@ functions on the left are then its possible targets.
 A click selects a box or an arrow and fills the inspector on the right with
 callers, callees, pointer sources and the places where a function's address is
 taken. Every location in the inspector opens in your editor. When no editor is
-set, callscope copies the location instead. Drag to pan, scroll to zoom and
+set, ruscal copies the location instead. Drag to pan, scroll to zoom and
 double-click empty space to fit the view. `Alt+Left` goes back and `Esc`
 clears the selection.
 
@@ -146,7 +146,7 @@ clears the selection.
 Some modules are called from almost everywhere, such as logging or a string
 helper module. Their arrows cross the whole picture and add little. You can
 mark such a module as a utility. Select it and press Treat as utility in the
-inspector, or start callscope with `--utility logging`.
+inspector, or start ruscal with `--utility logging`.
 
 A utility module leaves the graph and moves to a panel in the top right
 corner. Every box that calls it gets a small amber tag with the module's name,
@@ -154,13 +154,13 @@ so the callers stay visible. In a module view the tag sits on each function
 that calls the utility. To bring the arrows back, press Show with arrows on
 the corner box or use the View menu in the top bar.
 
-callscope shows external libraries the same way. Each caller gets a grey tag,
+ruscal shows external libraries the same way. Each caller gets a grey tag,
 there are no arrows, and the corner lists the libraries. Select a library in
 the corner to see which modules use it and which of its functions they call. A
 function's inspector lists its library calls with their source locations.
-callscope does not analyse the code of the libraries.
+ruscal does not analyse the code of the libraries.
 
-callscope names a library as follows:
+ruscal names a library as follows:
 
 - C++: from the header of the called function. The C++ standard library is
   `std`, and C and POSIX headers are `libc`. Any other header takes the name of
@@ -188,11 +188,11 @@ module, the distinct functions it calls in each library.
 
 ## Layout
 
-callscope first chooses a layout with few crossings, then draws the edges
+ruscal first chooses a layout with few crossings, then draws the edges
 without adding any.
 
 1. Layers. Calls point down the picture, or to the right in module views.
-   callscope reverses a few edges to break cycles and puts every box into a
+   ruscal reverses a few edges to break cycles and puts every box into a
    layer by the longest path to it. Long edges get invisible waypoints in the
    layers they pass.
 2. Order within layers. Barycentre and median sweeps start from the natural
@@ -236,23 +236,23 @@ attribute of its root element. The PNG keeps it in a `tEXt` chunk named
 Every box is a shape, and every strand is an orthogonal connector attached to
 its two shapes. Tags are child shapes that move with their box. draw.io stores
 a hand-adjusted orthogonal connector as one waypoint per inner segment.
-callscope writes its connectors the same way, so they stay orthogonal when you
+ruscal writes its connectors the same way, so they stay orthogonal when you
 move boxes.
 
 The file name follows the breadcrumbs, for example
-`callscope-modules-rules-ruleengine-evaluate.drawio.svg`. The top bar shows
+`ruscal-modules-rules-ruleengine-evaluate.drawio.svg`. The top bar shows
 where the file went, and a click on that notice copies the path.
-`docs/examples/` holds exports of both sample projects and of callscope
+`docs/examples/` holds exports of both sample projects and of ruscal
 itself.
 
 ## How the C++ analysis works
 
-callscope parses each translation unit with libclang. It walks only
+ruscal parses each translation unit with libclang. It walks only
 declarations in files under the project root and skips system headers.
 
 **Modules and interfaces.** A function belongs to the directory of the file
 that defines it. Some projects keep headers and sources in parallel `include/`
-and `src/` trees. callscope then drops that first directory level, so
+and `src/` trees. ruscal then drops that first directory level, so
 `include/net` and `src/net` form one module, `net`. A function is part of its
 module's public interface when all of these hold:
 
@@ -273,12 +273,12 @@ anonymous namespaces, private methods and lambdas.
 | callable | `handler(e)` on a `std::function`, `f(x)` on a template parameter, `std::invoke(f, i)` | the functions that can reach the callable |
 | dependent | an unresolved call inside a template | every project overload with that name |
 
-**Function-pointer tracking.** callscope runs a points-to analysis restricted to
+**Function-pointer tracking.** ruscal runs a points-to analysis restricted to
 function values. The analysis is flow-insensitive and inclusion-based, in the
 style of Andersen.
 
 1. Slots are places that can hold a function: variables, structured bindings,
-   parameters, return values and fields. callscope tracks fields per field,
+   parameters, return values and fields. ruscal tracks fields per field,
    not per object, so `Task::run` is one slot for all tasks.
 2. Sources are expressions that create a function value: `&f`, `f` decaying to
    a pointer, `&Class::method` and lambdas.
@@ -291,7 +291,7 @@ style of Andersen.
    through iterators, `at()` or `->second`.
 4. The solver propagates functions along the flows until nothing changes. An
    indirect call site is a slot too. When a site learns a new target, the
-   call's arguments start to flow into the target's parameters. callscope
+   call's arguments start to flow into the target's parameters. ruscal
    therefore follows a callback that passes through another indirect call.
 
 The result over-approximates: a call site lists every function that may arrive
@@ -300,27 +300,27 @@ functions that can arrive there and no others.
 
 **Known limits.** Field-based tracking merges all objects of one type. Both
 elements of a structured binding over a `std::pair` receive the contents of
-the whole pair. callscope does not show callables handed to library algorithms,
+the whole pair. ruscal does not show callables handed to library algorithms,
 such as `std::sort` or `std::thread`, as calls. Calls on dependent members
 inside templates, such as `x.foo()` where `x` has a dependent type, stay
-unresolved and are counted. callscope analyses macros as expanded and ignores
+unresolved and are counted. ruscal analyses macros as expanded and ignores
 implicit calls such as destructors and operators on library types.
 
-**Incremental updates.** callscope caches the facts of each translation unit
+**Incremental updates.** ruscal caches the facts of each translation unit
 with the list of project files that unit saw. After a change it parses only the
 units that include a changed file again. An edit to `registry.cpp` parses one
 unit in about half a second. Linking and solving always run over the whole
 program and take milliseconds. Views keep their focus across a new analysis
-because functions and call sites have stable keys. callscope keys lambdas and
+because functions and call sites have stable keys. ruscal keys lambdas and
 call sites by their enclosing function, not by their offset in the file.
 
 ## How the Rust analysis works
 
-| The Rust sample: function pointers | callscope on itself, with logging as a utility |
+| The Rust sample: function pointers | ruscal on itself, with logging as a utility |
 |---|---|
-| ![Function values in the Rust sample](docs/rust-pointers.png) | ![The analysis module group of callscope](docs/self-analysis.png) |
+| ![Function values in the Rust sample](docs/rust-pointers.png) | ![The analysis module group of ruscal](docs/self-analysis.png) |
 
-A `Cargo.toml` in the root makes callscope load the workspace with
+A `Cargo.toml` in the root makes ruscal load the workspace with
 rust-analyzer's library crates. Editors use the same crates for name
 resolution, type inference, trait solving and macro expansion. The standard
 library's sources come from the toolchain's `rust-src` component. The walk
@@ -360,21 +360,21 @@ function, and its calls count there. Its parameters receive what the receiver
 holds, so in `tasks.iter().for_each(|t| (t.run)())` the call still finds the
 functions stored in `Task::run`.
 
-**Macros and generated code.** callscope expands macros, so `info!(…)` counts
+**Macros and generated code.** ruscal expands macros, so `info!(…)` counts
 as a call to the logging function. It leaves out `#[cfg(test)]` code. It does
 not expand derives or other procedural macros and does not run build scripts.
 A call to an item that only such code generates counts as unresolved. One
 example is `Args::parse()` from `#[derive(Parser)]`.
 
-**Speed.** The workspace stays loaded between runs, and callscope feeds only
-changed files into it. The first analysis of callscope itself takes about 15
+**Speed.** The workspace stays loaded between runs, and ruscal feeds only
+changed files into it. The first analysis of ruscal itself takes about 15
 seconds. That time covers 30 files plus name resolution in all dependencies,
 rust-analyzer included. After an edit, a new analysis takes 0.5 to 2 seconds. A
 new file or a changed `Cargo.toml` loads the workspace again.
 
 ## Architecture
 
-callscope runs four threads:
+ruscal runs four threads:
 
 1. The watcher thread collects file events and sends batches of changed files.
 2. The analysis thread owns libclang and rust-analyzer. It turns each batch
@@ -434,7 +434,7 @@ sequence.
 `cmake -S examples/hearth -B build && cmake --build build && ./build/hearth`.
 Each row is a case the analysis has to get right.
 
-| Case | Where | What callscope shows |
+| Case | Where | What ruscal shows |
 |---|---|---|
 | calls between modules through public headers | `app/controller.cpp` | overview edges from `app` to `core`, `devices`, `rules`, `net` and `util` |
 | internal helpers: static, anonymous namespace, private | `util/text.cpp`, `util/math/stats.cpp`, `rules/` | grey internal boxes |
@@ -456,7 +456,7 @@ Each row is a case the analysis has to get right.
 | static initialisation | `rules/rule_engine.cpp` | a `[static init]` box that calls `builtin_condition_count` |
 | an external CMake package | `find_package(Threads)` and `pthread_setname_np` in `app/main.cpp` | a `Threads` tag on `app` |
 
-`callscope examples/hearth --report` prints all of it as text.
+`ruscal examples/hearth --report` prints all of it as text.
 
 ### Rust sample: kiln
 
@@ -466,7 +466,7 @@ overview with `log` as a utility.
 
 ![Overview of the Rust sample with log as a utility](docs/rust-overview.png)
 
-| Case | Where | What callscope shows |
+| Case | Where | What ruscal shows |
 |---|---|---|
 | calls between modules, private helpers | `jobs/builtin.rs` | `compile_units` is internal, and `announce` is public to its parent module |
 | nested module | `util/math.rs` | module `util/math` under `util` |
@@ -486,11 +486,11 @@ overview with `log` as a utility.
 
 `cargo test` checks these results.
 
-## callscope on itself
+## ruscal on itself
 
-Run `callscope . --exclude examples --utility logging` in the repository to
-see callscope's own call graph. `docs/examples/` holds exports of its views,
-and `docs/callscope-report.txt` holds the full text report. The library tags
+Run `ruscal . --exclude examples --utility logging` in the repository to
+see ruscal's own call graph. `docs/examples/` holds exports of its views,
+and `docs/ruscal-report.txt` holds the full text report. The library tags
 confirm the intended layering. Only `analysis/extract` uses `clang`, only
 `analysis/rust` uses the rust-analyzer crates, only the `ui` modules use
 `eframe`, and only `export/png` uses `resvg`.
@@ -508,3 +508,8 @@ with Rust 1.95 to 1.97. Later releases need Rust 1.98. `Cargo.lock` pins their
 `salsa` dependency to 0.28.2 because later 0.28 patch releases do not compile
 with them. After a `cargo update`, run
 `cargo update -p salsa -p salsa-macros -p salsa-macro-rules --precise 0.28.2`.
+
+## License
+
+All rights reserved. The source is public for reading only, and no license is
+granted. See [LICENSE](LICENSE).

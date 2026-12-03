@@ -74,7 +74,7 @@ pub fn init(min_level: Level, file: Option<&Path>) {
     let file = file.and_then(|path| match File::create(path) {
         Ok(f) => Some(Mutex::new(f)),
         Err(err) => {
-            eprintln!("callscope: cannot open log file {}: {err}", path.display());
+            eprintln!("ruscal: cannot open log file {}: {err}", path.display());
             None
         }
     });

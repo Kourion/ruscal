@@ -62,7 +62,7 @@ pub fn run(
         ..Default::default()
     };
     eframe::run_native(
-        "callscope",
+        "ruscal",
         options,
         Box::new(move |creation| {
             theme::apply(&creation.egui_ctx);

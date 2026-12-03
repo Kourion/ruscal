@@ -301,30 +301,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "callscope"
-version = "0.1.0"
-dependencies = [
- "clang",
- "clap",
- "crossbeam-channel",
- "eframe",
- "either",
- "epaint_default_fonts",
- "notify 9.0.0",
- "ra_ap_hir",
- "ra_ap_ide_db",
- "ra_ap_load-cargo",
- "ra_ap_paths",
- "ra_ap_project_model",
- "ra_ap_syntax",
- "ra_ap_vfs",
- "resvg",
- "serde",
- "serde_json",
- "shlex",
-]
-
-[[package]]
 name = "camino"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3262,6 +3238,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "ruscal"
+version = "0.1.0"
+dependencies = [
+ "clang",
+ "clap",
+ "crossbeam-channel",
+ "eframe",
+ "either",
+ "epaint_default_fonts",
+ "notify 9.0.0",
+ "ra_ap_hir",
+ "ra_ap_ide_db",
+ "ra_ap_load-cargo",
+ "ra_ap_paths",
+ "ra_ap_project_model",
+ "ra_ap_syntax",
+ "ra_ap_vfs",
+ "resvg",
+ "serde",
+ "serde_json",
+ "shlex",
 ]
 
 [[package]]

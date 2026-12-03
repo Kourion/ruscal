@@ -1,4 +1,4 @@
-//! callscope: wiring only.
+//! ruscal: wiring only.
 //!
 //! Every top-level module is entered once, in this order:
 //! cli → logging → one-shot mode: analysis → report / graph → export
@@ -51,14 +51,14 @@ fn main() {
     let options = match view_options(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("callscope: {message}");
+            eprintln!("ruscal: {message}");
             std::process::exit(2);
         }
     };
 
     if args.report || args.export.is_some() {
         if let Err(message) = one_shot(&args, &settings, &options) {
-            eprintln!("callscope: {message}");
+            eprintln!("ruscal: {message}");
             std::process::exit(1);
         }
         return;
@@ -127,7 +127,7 @@ fn main() {
             export::write(scene, &path, format).map(|()| path.canonicalize().unwrap_or(path))
         });
 
-    let window_title = format!("callscope — {}", root.display());
+    let window_title = format!("ruscal — {}", root.display());
     let settings = ui::Settings {
         window_title,
         options,
@@ -135,7 +135,7 @@ fn main() {
         export: exporter,
     };
     if let Err(message) = ui::run(settings, scenes_rx, requests_tx, waker) {
-        eprintln!("callscope: {message}");
+        eprintln!("ruscal: {message}");
         std::process::exit(1);
     }
     drop(watch);

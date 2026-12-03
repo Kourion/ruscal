@@ -1,5 +1,5 @@
-callscope report: . (generation 1)
-  1 translation units (30 files, 15.7s of parsing), 29 modules, 416 functions, 1118 call edges, 10 indirect call sites, 1 unresolved calls
+ruscal report: . (generation 1)
+  1 translation units (30 files, 14.9s of parsing), 29 modules, 416 functions, 1118 call edges, 10 indirect call sites, 1 unresolved calls
 
 MODULES (public / internal functions)
   (root)           0 / 7   Cargo.toml src/main.rs
@@ -136,7 +136,7 @@ INDIRECT CALL SITES
       -> λ@views.rs:1156                          (taken at src/graph/views.rs:1156)
   src/main.rs:110              wake()                                   callable object, in λ@main.rs:108
       -> λ@mod.rs:70                              (taken at src/ui/mod.rs:70)
-  src/ui/mod.rs:64             eframe::run_native( "callscope", options, Box::new(move |creation| { theme::app… callable object, in ui::run
+  src/ui/mod.rs:64             eframe::run_native( "ruscal", options, Box::new(move |creation| { theme::apply(… callable object, in ui::run
       -> λ@mod.rs:67                              (taken at src/ui/mod.rs:64)
   src/ui/mod.rs:162            open(&source)                            callable object, in ui::App::apply
       -> λ@main.rs:115                            (taken at src/main.rs:114)

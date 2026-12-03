@@ -13,7 +13,7 @@ use clap::Parser;
 /// std::function, closures, dyn Fn and generic parameters are resolved by
 /// tracking where function values flow.
 #[derive(Debug, Parser)]
-#[command(name = "callscope", version)]
+#[command(name = "ruscal", version)]
 pub struct Args {
     /// Project root (defaults to the current directory).
     pub root: Option<PathBuf>,

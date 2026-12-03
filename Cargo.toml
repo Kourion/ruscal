@@ -1,9 +1,11 @@
 [package]
-name = "callscope"
+name = "ruscal"
 version = "0.1.0"
 edition = "2024"
 description = "Static call-graph explorer for C++20 and Rust projects, organised by modules, with function-pointer tracking"
-license = "MIT"
+license-file = "LICENSE"
+# All rights reserved: never publish to crates.io.
+publish = false
 
 [dependencies]
 clang = { version = "2.1", features = ["clang_10_0", "runtime"] }

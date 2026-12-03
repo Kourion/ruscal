@@ -9,7 +9,7 @@ pub fn render(program: &Program) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "callscope report: {} (generation {})",
+        "ruscal report: {} (generation {})",
         program.root.display(),
         program.generation
     );

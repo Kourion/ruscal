@@ -3,7 +3,7 @@ project(hearth CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-# callscope reads build/compile_commands.json when it exists.
+# ruscal reads build/compile_commands.json when it exists.
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 file(GLOB_RECURSE HEARTH_SOURCES CONFIGURE_DEPENDS
@@ -14,7 +14,7 @@ file(GLOB_RECURSE HEARTH_SOURCES CONFIGURE_DEPENDS
      ${CMAKE_SOURCE_DIR}/rules/*.cpp
      ${CMAKE_SOURCE_DIR}/util/*.cpp)
 
-# An external package: callscope names the library after it.
+# An external package: ruscal names the library after it.
 find_package(Threads REQUIRED)
 
 add_executable(hearth ${HEARTH_SOURCES})

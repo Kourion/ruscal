@@ -165,7 +165,7 @@ impl State {
     fn placeholder(&self) -> Scene {
         let mut scene = Scene {
             view: self.request.clone(),
-            title: "callscope".into(),
+            title: "ruscal".into(),
             description: "Waiting for the first analysis to finish.".into(),
             ..Scene::default()
         };

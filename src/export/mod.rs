@@ -39,9 +39,9 @@ pub fn write(scene: &Scene, path: &Path, format: ExportFormat) -> Result<(), Str
     std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// A file name for the scene, e.g. `callscope-module-core.drawio.svg`.
+/// A file name for the scene, e.g. `ruscal-module-core.drawio.svg`.
 pub fn file_name(scene: &Scene, format: ExportFormat) -> String {
-    let mut slug = String::from("callscope");
+    let mut slug = String::from("ruscal");
     for crumb in &scene.crumbs {
         slug.push('-');
         let mut last_dash = false;
@@ -122,7 +122,7 @@ mod tests {
         };
         assert_eq!(
             file_name(&scene, ExportFormat::DrawioPng),
-            "callscope-modules-rules-ruleengine-evaluate.drawio.png"
+            "ruscal-modules-rules-ruleengine-evaluate.drawio.png"
         );
     }
 

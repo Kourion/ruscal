@@ -43,7 +43,7 @@ impl Shell {
         let mut intents = Vec::new();
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("callscope")
+                RichText::new("ruscal")
                     .monospace()
                     .strong()
                     .size(16.0)
