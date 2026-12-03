@@ -4,7 +4,9 @@
 //!
 //! C++ arguments come from a `compile_commands.json` when one is given or
 //! found (in the root or in `build/`); otherwise every source file under the
-//! root is parsed with `-std=c++20 -I<root>` plus any extra arguments. A
+//! root is parsed with `-std=c++20 -I<root>` plus any extra arguments. In a
+//! split layout the public `include/` directory and the private `include/`
+//! directories next to each source (`src/devices/include`) are added too. A
 //! `Cargo.toml` in the root makes the project (also) a Rust project.
 
 use std::path::{Path, PathBuf};
@@ -142,14 +144,35 @@ fn from_directory(root: &Path, extra_args: &[String], exclude: &[String]) -> Vec
         "-std=c++20".to_string(),
     ];
     args.push(format!("-I{}", root.display()));
+    for dir in INCLUDE_DIRS {
+        let public = root.join(dir);
+        if public.is_dir() {
+            args.push(format!("-I{}", public.display()));
+        }
+    }
     args.extend(extra_args.iter().cloned());
     files
         .into_iter()
-        .map(|file| TuSpec {
-            file,
-            args: args.clone(),
+        .map(|file| {
+            let mut args = args.clone();
+            args.extend(private_include_dirs(root, &file).map(|d| format!("-I{}", d.display())));
+            TuSpec { file, args }
         })
         .collect()
+}
+
+/// Directory names that hold headers: `include/` at the root holds a split
+/// layout's public headers, inside a module its private ones.
+const INCLUDE_DIRS: &[&str] = &["include", "inc"];
+
+/// The `include/` directories next to a source file and next to each of its
+/// parent directories below the root, nearest first.
+fn private_include_dirs<'a>(root: &'a Path, file: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+    file.ancestors()
+        .skip(1)
+        .take_while(move |dir| *dir != root && dir.starts_with(root))
+        .flat_map(|dir| INCLUDE_DIRS.iter().map(move |name| dir.join(name)))
+        .filter(|dir| dir.is_dir())
 }
 
 fn collect_sources(dir: &Path, exclude: &[String], out: &mut Vec<PathBuf>) {

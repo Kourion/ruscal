@@ -472,6 +472,120 @@ mod tests {
         );
     }
 
+    /// What a scene shows, without positions or source locations: boxes by
+    /// role, title, badge and tags (plus the counts on module boxes), edges by
+    /// the titles at their ends and their strands.
+    fn shape(scene: &Scene) -> (Vec<String>, Vec<String>) {
+        let mut nodes: Vec<String> = scene
+            .nodes
+            .iter()
+            .map(|n| {
+                let counts = match n.role {
+                    NodeRole::Module | NodeRole::Utility | NodeRole::Library => n.subtitle.as_str(),
+                    _ => "",
+                };
+                let tags: Vec<&str> = n.tags.iter().map(|t| t.label.as_str()).collect();
+                format!("{:?} {} {counts} {:?} {tags:?}", n.role, n.title, n.badge)
+            })
+            .collect();
+        nodes.sort();
+        let mut edges: Vec<String> = scene
+            .edges
+            .iter()
+            .map(|e| {
+                let strands: Vec<String> = e
+                    .strands
+                    .iter()
+                    .map(|s| format!("{:?}x{}", s.style, s.count))
+                    .collect();
+                format!(
+                    "{} -> {} {strands:?}",
+                    scene.nodes[e.from].title, scene.nodes[e.to].title
+                )
+            })
+            .collect();
+        edges.sort();
+        (nodes, edges)
+    }
+
+    #[test]
+    fn split_layout_gives_the_same_graphs() {
+        let original = sample("hearth");
+        let split = sample("hearth-split");
+        let options = ViewOptions::default();
+        let same = |a: &ViewRequest, b: &ViewRequest| {
+            let (left, right) = (
+                compose(&original, a, &options),
+                compose(&split, b, &options),
+            );
+            assert_eq!(shape(&left), shape(&right), "{a:?}");
+            assert!(!left.nodes.is_empty(), "{a:?} is empty");
+        };
+        let paths: Vec<&str> = original.modules.iter().map(|m| m.path.as_str()).collect();
+        let split_paths: Vec<&str> = split.modules.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, split_paths);
+
+        let mut views = vec![ViewRequest::Overview, ViewRequest::Pointers { focus: None }];
+        views.extend(paths.iter().map(|p| ViewRequest::Module {
+            path: p.to_string(),
+            focus: None,
+        }));
+        for view in &views {
+            same(view, view);
+        }
+        // Every named function in focus (lambdas are named by file and line).
+        let mut focused = 0;
+        for f in original
+            .functions
+            .iter()
+            .filter(|f| !f.qualified.starts_with('λ'))
+        {
+            // The signature tells overloads apart; a static initialiser's
+            // names its file, whose path differs.
+            let named: Vec<_> = split
+                .functions
+                .iter()
+                .filter(|g| g.qualified == f.qualified)
+                .collect();
+            let g = match named.as_slice() {
+                [only] => *only,
+                _ => *named
+                    .iter()
+                    .find(|g| g.signature == f.signature)
+                    .unwrap_or_else(|| panic!("{} is missing", f.qualified)),
+            };
+            let path = original.modules[f.module].path.clone();
+            same(
+                &ViewRequest::Module {
+                    path: path.clone(),
+                    focus: Some(f.key.clone()),
+                },
+                &ViewRequest::Module {
+                    path,
+                    focus: Some(g.key.clone()),
+                },
+            );
+            focused += 1;
+        }
+        // Everything that reaches each indirect call.
+        for site in &original.indirect_sites {
+            let other = split
+                .indirect_sites
+                .iter()
+                .find(|s| s.text == site.text)
+                .unwrap_or_else(|| panic!("no call {}", site.text));
+            same(
+                &ViewRequest::Pointers {
+                    focus: Some(original.slots[site.slot].key.clone()),
+                },
+                &ViewRequest::Pointers {
+                    focus: Some(split.slots[other.slot].key.clone()),
+                },
+            );
+        }
+        assert!(focused > 60, "{focused} functions compared");
+    }
+
     #[test]
     fn libraries_are_tags_without_arrows() {
         let program = sample("hearth");

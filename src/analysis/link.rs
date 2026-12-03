@@ -12,13 +12,16 @@
 //! Module rule: a C++ function belongs to the directory of the file that
 //! defines it. If the project keeps headers and sources in parallel
 //! `include/` and `src/` trees, that first directory level is dropped so
-//! `include/net` and `src/net` form one module. Rust files bring their module
-//! path along (`graph/layout` for `src/graph/layout.rs`).
+//! `include/net` and `src/net` form one module, and a module's private
+//! `include/` directory (`src/net/include`) belongs to the module itself.
+//! Rust files bring their module path along (`graph/layout` for
+//! `src/graph/layout.rs`).
 //!
 //! Visibility rule: a function is part of its module's public interface when
-//! it is declared in its interface (a C++ header; for Rust, visible outside
-//! its module), has external linkage, is not in a `detail`-style namespace
-//! and, for members, is public.
+//! it is declared in its interface (a C++ header, which in a split layout
+//! must be under the top `include/` tree; for Rust, visible outside its
+//! module), has external linkage, is not in a `detail`-style namespace and,
+//! for members, is public.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -312,10 +315,35 @@ impl ModuleMap {
         }
     }
 
+    /// Whether a declaration here can make a function public: in a split
+    /// layout only headers under the top `include/` tree can.
+    fn is_public_location(&self, file: &str) -> bool {
+        if self.explicit.contains_key(file) || !self.split_layout {
+            return true;
+        }
+        file.split_once('/')
+            .is_some_and(|(top, _)| INCLUDE_DIRS.contains(&top))
+    }
+
     fn module_of(&self, file: &str) -> String {
         if let Some(module) = self.explicit.get(file) {
             return module.clone();
         }
+        let module = self.directory_module(file);
+        // A private `include/` directory inside a module belongs to it.
+        let mut parts: Vec<&str> = module.split('/').collect();
+        if self.split_layout {
+            parts = parts
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| *i == 0 || !INCLUDE_DIRS.contains(p))
+                .map(|(_, p)| *p)
+                .collect();
+        }
+        parts.join("/")
+    }
+
+    fn directory_module(&self, file: &str) -> String {
         let directory = file.rsplit_once('/').map_or("", |(dir, _)| dir);
         if self.split_layout
             && let Some((top, rest)) = directory.split_once('/')
@@ -395,7 +423,9 @@ impl Builder {
                     )
                 })
                 .expect("non-empty");
-            let in_interface = facts.iter().any(|f| f.in_interface);
+            let in_interface = facts
+                .iter()
+                .any(|f| f.in_interface && self.module_map.is_public_location(&f.loc.file));
             let external = facts.iter().any(|f| f.external_linkage);
             let detail = facts.iter().any(|f| f.in_detail_namespace);
             let access = facts
@@ -881,5 +911,10 @@ mod tests {
         let map = ModuleMap::new(files.iter(), std::iter::empty());
         assert_eq!(map.module_of("include/net/a.hpp"), "net");
         assert_eq!(map.module_of("src/net/a.cpp"), "net");
+        // A module's private headers belong to the module and are not public.
+        assert_eq!(map.module_of("src/net/include/detail.hpp"), "net");
+        assert_eq!(map.module_of("src/util/math/include/sum.hpp"), "util/math");
+        assert!(map.is_public_location("include/net/a.hpp"));
+        assert!(!map.is_public_location("src/net/include/detail.hpp"));
     }
 }

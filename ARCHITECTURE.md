@@ -60,11 +60,18 @@ sequence.
 libclang parses each translation unit. ruscal walks only declarations in files
 under the project root.
 
-A function belongs to the directory of the file that defines it. With
-parallel `include/` and `src/` trees, `include/net` and `src/net` form one
-module. A function is public when it is declared in a header, has external
-linkage, is outside `detail`, `internal` and `impl` namespaces, and is a
-public member if it is a member. Everything else is internal.
+A function belongs to the directory of the file that defines it. In a split
+layout, with `include/` and `src/` at the root, `include/net` and `src/net`
+form one module `net`, and the private header directory `src/net/include`
+belongs to `net` too. A function is public when it is declared in a header,
+has external linkage, is outside `detail`, `internal` and `impl` namespaces,
+and is a public member if it is a member. In a split layout the header must be
+under `include/`, so a function declared only in `src/net/include` is
+internal. Everything else is internal too, including anonymous namespaces.
+
+Without a compilation database, ruscal parses each file with `-I` for the
+root, for `include/` and for every `include/` directory between the file and
+the root.
 
 | Call kind | Example | Resolved to |
 |---|---|---|
@@ -171,6 +178,15 @@ virtual dispatch, a C function pointer with a `void*` context, `std::function`
 in a map of vectors, a designated-initialiser table of pointers, a pointer to
 a virtual member function, an `extern "C"` callback, a constrained template,
 `std::invoke`, static initialisation and a `find_package(Threads)` library.
+
+`examples/hearth-split` is the same program in the split layout. Each
+module's public headers are in `include/<module>`, its sources in
+`src/<module>`, and the declarations of its internal helpers in
+`src/<module>/include`. The sources qualify every definition, as in
+`void devices::Lamp::turn_on()`, instead of opening a namespace block, and a
+few helpers stay in anonymous namespaces. A test checks that every view of
+both versions shows the same boxes and arrows: the overview, each module, the
+pointer view, each function in focus and each indirect call.
 
 `examples/kiln` is a Rust build runner. Its cases include `dyn Trait` and
 generic dispatch, a trait default method, `Box<dyn Fn>` in a map of vectors,

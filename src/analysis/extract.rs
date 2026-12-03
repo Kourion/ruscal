@@ -41,10 +41,16 @@ pub struct Extractor<'c> {
 }
 
 /// Loads libclang and runs `body` with an extractor. libclang can be loaded
-/// only once per process at a time, so `body` should run for as long as
-/// extraction is needed. Without libclang the extractor still exists (a
+/// only once per process at a time: other callers wait until `body` returns,
+/// so `body` should run for as long as extraction is needed. Without libclang the extractor still exists (a
 /// Rust-only project needs none) and [`Extractor::check`] says why not.
 pub fn with_extractor<R>(body: impl FnOnce(&mut Extractor<'_>) -> R) -> R {
+    // A second caller in the same process (tests run in parallel) waits for
+    // the first instead of failing to load libclang.
+    static LIBCLANG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _only_one = LIBCLANG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     match Clang::new() {
         Ok(clang) => {
             let index = Index::new(&clang, false, false);

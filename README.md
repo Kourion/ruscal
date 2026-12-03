@@ -30,8 +30,11 @@ The first build takes a few minutes.
 ```
 
 ruscal reads `compile_commands.json` for C++ when the project has one, and
-`Cargo.toml` for Rust. Try the C++ sample in `examples/hearth` or the Rust
-sample in `examples/kiln`.
+`Cargo.toml` for Rust. A C++ module is a directory. ruscal also understands the
+split layout with public headers in `include/<module>`, sources in
+`src/<module>` and private headers in `src/<module>/include`. Try the C++
+sample in `examples/hearth`, the same program in the split layout in
+`examples/hearth-split`, or the Rust sample in `examples/kiln`.
 
 - The start view shows one box per module. A module is a directory in C++ and
   a Rust module in Rust.
