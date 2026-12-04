@@ -48,6 +48,11 @@ sample in `examples/hearth`, the same program in the split layout in
 Click a box for details. Drag to pan, scroll to zoom, double-click empty space
 to fit, and press `Alt+Left` to go back.
 
+A call that the compiler could not resolve, for example in an inactive
+`#ifdef` block or in a file whose headers were not found, still shows up when
+its name matches a project function. It is drawn as a long grey dash and
+marked "by name".
+
 | One function | Everything that reaches one call |
 |---|---|
 | ![Focus on RuleEngine::evaluate](docs/focus.png) | ![What reaches the call sensor_()](docs/call-site.png) |

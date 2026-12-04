@@ -28,7 +28,7 @@ use clang::{Accessibility, Clang, Entity, EntityKind as K, Index, Linkage, Type,
 
 use super::facts::{
     Access, CallFact, Callee, FlowFact, FnFact, FnKind, IndirectKind, LibraryCallFact, Loc,
-    SlotFact, SlotKindFact, TuFacts, TuSpec, Val, is_header,
+    SlotFact, SlotKindFact, Span, TuFacts, TuSpec, Val, is_header,
 };
 
 /// Namespaces whose functions never count as a public interface.
@@ -386,6 +386,7 @@ impl<'f> Walker<'f> {
         };
         let Some(loc) = self.loc_of(&e) else { return };
         let file_name = loc.file.rsplit('/').next().unwrap_or(&loc.file).to_string();
+        let body = self.body_span(e);
         let signature =
             operator
                 .get_display_name()
@@ -405,6 +406,7 @@ impl<'f> Walker<'f> {
             in_detail_namespace: false,
             is_virtual: false,
             enclosing: ctx.function.clone(),
+            body,
         });
         self.parameters(operator, &key);
         let inner = Ctx {
@@ -459,7 +461,46 @@ impl<'f> Walker<'f> {
                 .any(|s| DETAIL_NAMESPACES.contains(&s.as_str())),
             is_virtual: e.is_virtual_method(),
             enclosing,
+            body: if e.is_definition() {
+                self.body_span(e)
+            } else {
+                None
+            },
         })
+    }
+
+    /// From the start of the body (or of a constructor's member
+    /// initialisers) to the end of the definition.
+    fn body_span(&mut self, e: Entity<'_>) -> Option<Span> {
+        let children = e.get_children();
+        let start = children
+            .iter()
+            .find(|c| matches!(c.get_kind(), K::MemberRef) && e.get_kind() == K::Constructor)
+            .or_else(|| {
+                children
+                    .iter()
+                    .rev()
+                    .find(|c| matches!(c.get_kind(), K::CompoundStmt | K::TryStmt))
+            })?;
+        let begin = start.get_range()?.get_start().get_file_location();
+        let end = e.get_range()?.get_end().get_file_location();
+        let file = self.relative(&begin.file?.get_path())?;
+        let end_file = self.relative(&end.file?.get_path())?;
+        if file != end_file {
+            return None; // a body put together by macros
+        }
+        Some((
+            Loc {
+                file: file.clone(),
+                line: begin.line,
+                column: begin.column,
+            },
+            Loc {
+                file,
+                line: end.line,
+                column: end.column,
+            },
+        ))
     }
 
     fn parameters(&mut self, function: Entity<'_>, key: &str) {
@@ -664,6 +705,7 @@ impl<'f> Walker<'f> {
                 in_detail_namespace: false,
                 is_virtual: false,
                 enclosing: None,
+                body: None,
             });
         }
         key
@@ -886,6 +928,7 @@ impl<'f> Walker<'f> {
             library,
             function,
             site: site.clone(),
+            key: function_key(target),
         };
         if self.library_seen.insert((
             fact.caller.clone(),

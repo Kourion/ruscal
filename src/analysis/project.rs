@@ -170,6 +170,52 @@ fn from_directory(root: &Path, extra_args: &[String], exclude: &[String]) -> Vec
         .collect()
 }
 
+/// Every header below the root, relative to it, for [`include_dir_for`].
+pub fn headers(root: &Path, exclude: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_files(root, exclude, &mut |path| {
+        if is_header(path)
+            && let Ok(relative) = path.strip_prefix(root)
+        {
+            out.push(relative.to_path_buf());
+        }
+    });
+    out.sort();
+    out
+}
+
+/// For an `#include "rules/engine.hpp"` that the compiler did not find: the
+/// project directory that holds `rules/engine.hpp`, nearest to `file` when
+/// several do.
+pub fn include_dir_for(
+    root: &Path,
+    headers: &[PathBuf],
+    missing: &str,
+    file: &Path,
+) -> Option<PathBuf> {
+    let missing = Path::new(missing);
+    if missing.is_absolute() || missing.components().any(|c| c.as_os_str() == "..") {
+        return None;
+    }
+    let relative_file = file.strip_prefix(root).unwrap_or(file);
+    headers
+        .iter()
+        .filter(|h| h.ends_with(missing))
+        .map(|h| {
+            let depth = missing.components().count();
+            let components: Vec<_> = h.components().collect();
+            let base: PathBuf = components[..components.len() - depth].iter().collect();
+            let near = base
+                .components()
+                .zip(relative_file.components())
+                .take_while(|(a, b)| a == b)
+                .count();
+            (near, std::cmp::Reverse(base.components().count()), base)
+        })
+        .max()
+        .map(|(_, _, base)| root.join(base))
+}
+
 /// Directory names that hold headers: `include/` at the root holds a split
 /// layout's public headers, inside a module its private ones.
 const INCLUDE_DIRS: &[&str] = &["include", "inc"];
@@ -502,6 +548,40 @@ mod tests {
         let found = discover(&root, None, &[], &[]).expect("discovered");
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(found.units.len(), 1, "{:?}", found.units);
+    }
+
+    #[test]
+    fn missing_includes_are_found_in_the_project() {
+        let root = Path::new("/p");
+        let headers: Vec<PathBuf> = [
+            "a/rules/engine.hpp",
+            "b/rules/engine.hpp",
+            "b/util/text.hpp",
+            "include/fmt/core.h",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let find =
+            |missing: &str, file: &str| include_dir_for(root, &headers, missing, Path::new(file));
+        assert_eq!(
+            find("rules/engine.hpp", "/p/b/rules/engine.cpp"),
+            Some(PathBuf::from("/p/b"))
+        );
+        assert_eq!(
+            find("rules/engine.hpp", "/p/a/main.cpp"),
+            Some(PathBuf::from("/p/a"))
+        );
+        assert_eq!(
+            find("text.hpp", "/p/a/main.cpp"),
+            Some(PathBuf::from("/p/b/util"))
+        );
+        assert_eq!(
+            find("fmt/core.h", "/p/src/x.cc"),
+            Some(PathBuf::from("/p/include"))
+        );
+        assert_eq!(find("vector", "/p/a/main.cpp"), None);
+        assert_eq!(find("../x.hpp", "/p/a/main.cpp"), None);
     }
 
     #[test]

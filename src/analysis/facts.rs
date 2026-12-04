@@ -122,7 +122,13 @@ pub struct FnFact {
     pub is_virtual: bool,
     /// For lambdas and static initialisers: the enclosing function, if any.
     pub enclosing: Option<String>,
+    /// For definitions: where the body starts and ends, for the search of
+    /// calls by name.
+    pub body: Option<Span>,
 }
+
+/// Where a piece of source starts and ends.
+pub type Span = (Loc, Loc);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlotKindFact {
@@ -188,6 +194,10 @@ pub struct LibraryCallFact {
     /// The library function, e.g. `vector::push_back`, `Vec::push`.
     pub function: String,
     pub site: Loc,
+    /// The callee's function key. A project header included as a system
+    /// header (`-isystem`) makes a project function look like a library
+    /// one; the link step turns such calls back into project calls.
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Clone)]

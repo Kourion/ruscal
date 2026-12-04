@@ -145,6 +145,9 @@ pub enum CallKind {
     /// Template-dependent call resolved by name to an overload set, or a
     /// Rust call through a generic parameter: any implementation.
     Dependent,
+    /// Found only by name in the source text: in code the compiler could not
+    /// resolve (a header not found, an inactive `#if` block, a macro).
+    ByName,
 }
 
 impl CallKind {
@@ -156,6 +159,7 @@ impl CallKind {
             CallKind::MemberPointer => "member pointer",
             CallKind::Callable => "callable object",
             CallKind::Dependent => "generic",
+            CallKind::ByName => "by name",
         }
     }
 }
@@ -253,6 +257,8 @@ pub struct Stats {
     pub parse_seconds: f64,
     /// Calls the analysis could not resolve (e.g. dependent member calls).
     pub unresolved_calls: usize,
+    /// Call edges found only by name in the source text.
+    pub by_name_calls: usize,
 }
 
 impl Program {

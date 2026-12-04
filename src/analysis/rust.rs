@@ -48,7 +48,7 @@ use ra_ap_vfs::{FileId, Vfs, VfsPath};
 
 use super::facts::{
     Access, CallFact, Callee, FlowFact, FnFact, FnKind, IndirectKind, LibraryCallFact, Loc,
-    SlotFact, SlotKindFact, TuFacts, Val,
+    SlotFact, SlotKindFact, Span, TuFacts, Val,
 };
 
 /// Library methods that put their arguments into the receiver.
@@ -278,6 +278,7 @@ impl<'a> Walker<'a> {
                 library,
                 function,
                 site: site.clone(),
+                key: None,
             });
         }
     }
@@ -304,8 +305,7 @@ impl<'a> Walker<'a> {
             let Ok(relative) = path.strip_prefix(self.root) else {
                 continue;
             };
-            if path.extension().is_none_or(|e| e != "rs")
-                || relative.components().any(|c| c.as_os_str() == "target")
+            if path.extension().is_none_or(|e| e != "rs") || in_build_directory(self.root, relative)
             {
                 continue;
             }
@@ -505,6 +505,19 @@ impl<'a> Walker<'a> {
             .unwrap_or_default()
     }
 
+    /// Where a node starts and ends, unless it comes from a macro.
+    fn span(&self, node: &SyntaxNode) -> Option<Span> {
+        if self.sema.hir_file_for(node).is_macro() {
+            return None;
+        }
+        let range = self.sema.original_range_opt(node)?;
+        let file = range.file_id.file_id(self.db);
+        Some((
+            self.position(file, range.range.start())?,
+            self.position(file, range.range.end())?,
+        ))
+    }
+
     /// Location of a node that rust-analyzer parsed outside these semantics.
     fn loc_in(&self, file: HirFileId, range: TextRange) -> Option<Loc> {
         let file = file.file_id()?.file_id(self.db);
@@ -560,6 +573,7 @@ impl<'a> Walker<'a> {
             in_detail_namespace: false,
             is_virtual: matches!(container, Some(AssocItemContainer::Trait(_))),
             enclosing: None,
+            body: function.body().and_then(|b| self.span(b.syntax())),
         });
     }
 
@@ -1092,6 +1106,7 @@ impl<'a> Walker<'a> {
             in_detail_namespace: false,
             is_virtual: false,
             enclosing: Some(owner),
+            body: closure.body().and_then(|b| self.span(b.syntax())),
         });
         self.owners.push(Owner {
             key: key.clone(),
@@ -1424,6 +1439,24 @@ impl<'a> Walker<'a> {
 }
 
 /// The expression without parentheses, `&`, `move` wrappers.
+/// Whether `relative` lies in a Cargo build directory. A module may well be
+/// called `target`; a build directory holds Cargo's own marker files.
+fn in_build_directory(root: &Path, relative: &Path) -> bool {
+    let mut dir = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        dir.push(component);
+        if component.as_os_str() == "target"
+            && ["CACHEDIR.TAG", ".rustc_info.json", "debug", "release"]
+                .iter()
+                .any(|marker| dir.join(marker).exists())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn strip(expr: &ast::Expr) -> ast::Expr {
     match expr {
         ast::Expr::ParenExpr(e) => e.expr().map_or_else(|| expr.clone(), |e| strip(&e)),
