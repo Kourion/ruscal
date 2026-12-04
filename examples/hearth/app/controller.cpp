@@ -6,30 +6,36 @@
 
 #include "devices/registry.hpp"
 #include "devices/thermostat.hpp"
+#include "logging/logging.hpp"
 #include "net/transport.hpp"
 #include "util/math/stats.hpp"
 #include "util/text.hpp"
 
-namespace app {
+namespace krn::app {
 namespace {
 
 using Step = void (*)(Controller&);
 
 void print_line(const std::string& line) {
+    logging::debug("print {} characters", line.size());
     std::printf("%s\n", line.c_str());
 }
 
 }  // namespace
 
-Controller::Controller() : rules_(&Controller::resolve_device, this) {}
+Controller::Controller() : rules_(&Controller::resolve_device, this) {
+    logging::info("new controller");
+}
 
 Controller::~Controller() {
+    logging::info("controller done after {} ticks", tick_);
     if (link_ != nullptr) {
-        transport_close(link_);
+        net::transport_close(link_);
     }
 }
 
 void Controller::start() {
+    logging::info("start");
     // An array of function pointers, iterated and called one by one.
     static constexpr Step kStartup[] = {
         &Controller::step_load_devices,
@@ -42,23 +48,27 @@ void Controller::start() {
 }
 
 void Controller::run(int ticks) {
+    logging::info("run {} ticks", ticks);
     for (int i = 0; i < ticks; ++i) {
         scheduler_.tick();
-        transport_poll(link_);
+        net::transport_poll(link_);
     }
     report();
 }
 
 devices::Device* Controller::find_device(const std::string& name) {
+    logging::info("find the device {}", name);
     for (auto& device : devices_) {
         if (util::iequals(device->name(), name)) {
             return device.get();
         }
     }
+    krn::logging::error("no device {}", name);
     return nullptr;
 }
 
 void Controller::step_load_devices(Controller& self) {
+    logging::debug("load the devices");
     for (const std::string& spec : util::split("lamp:hall, lamp:desk, thermostat:living", ',')) {
         const auto parts = util::split(spec, ':');
         if (parts.size() != 2) continue;
@@ -72,6 +82,7 @@ void Controller::step_load_devices(Controller& self) {
 }
 
 void Controller::step_install_rules(Controller& self) {
+    logging::debug("install the rules");
     self.rules_.add_rule({.sensor = "living",
                           .device = "living",
                           .when = rules::condition_by_name("too_cold"),
@@ -88,6 +99,7 @@ void Controller::step_install_rules(Controller& self) {
 }
 
 void Controller::step_wire_events(Controller& self) {
+    logging::debug("wire the events");
     self.bus_.subscribe("reading", [&self](const core::Event& e) { self.handle_reading(e); });
     self.bus_.subscribe("command", [&self](const core::Event& e) { self.handle_command(e); });
     self.bus_.subscribe("reading", [](const core::Event& e) { print_line("reading " + e.payload); });
@@ -96,12 +108,13 @@ void Controller::step_wire_events(Controller& self) {
     // A non-capturing lambda converted to a plain function pointer with unary +.
     self.scheduler_.add_task("heartbeat", +[](void*) { print_line("heartbeat"); }, nullptr, 2);
 
-    self.link_ = transport_open("sim://sensors");
-    transport_set_callback(self.link_, &Controller::on_message, &self);
+    self.link_ = net::transport_open("sim://sensors");
+    net::transport_set_callback(self.link_, &Controller::on_message, &self);
 }
 
 void Controller::on_tick(void* self) {
     auto& controller = *static_cast<Controller*>(self);
+    logging::debug("on tick {}", controller.tick_);
     ++controller.tick_;
     for (auto& device : controller.devices_) {
         device->update(0.5);  // virtual dispatch
@@ -109,9 +122,13 @@ void Controller::on_tick(void* self) {
 }
 
 void Controller::on_message(const char* payload, void* self) {
+    logging::debug("on message {}", payload);
     auto& controller = *static_cast<Controller*>(self);
     const auto parts = util::split(payload, ':');
-    if (parts.size() < 3) return;
+    if (parts.size() < 3) {
+        logging::error("malformed message {}", payload);
+        return;
+    }
     const core::Event event{
         .topic = parts[0] == "temp" ? "reading" : "command",
         .payload = util::join({parts[1], parts[2]}, ":"),
@@ -121,10 +138,12 @@ void Controller::on_message(const char* payload, void* self) {
 }
 
 devices::Device* Controller::resolve_device(const std::string& name, void* self) {
+    logging::debug("resolve the device {}", name);
     return static_cast<Controller*>(self)->find_device(name);
 }
 
 void Controller::handle_reading(const core::Event& event) {
+    logging::debug("handle the reading {}", event.payload);
     const auto parts = util::split(event.payload, ':');
     const int fired = rules_.evaluate({.sensor = parts[0], .value = event.value});
     if (fired > 0) {
@@ -133,6 +152,7 @@ void Controller::handle_reading(const core::Event& event) {
 }
 
 void Controller::handle_command(const core::Event& event) {
+    logging::debug("handle the command {}", event.payload);
     const auto parts = util::split(event.payload, ':');
     if (devices::Device* device = find_device(parts[0])) {
         if (device->is_on()) {
@@ -144,6 +164,7 @@ void Controller::handle_command(const core::Event& event) {
 }
 
 void Controller::report() const {
+    logging::debug("report on {} devices", devices_.size());
     std::vector<double> temperatures;
     util::math::repeat(devices_.size(), [&](std::size_t i) {
         const auto& device = devices_[i];
@@ -156,7 +177,8 @@ void Controller::report() const {
 }
 
 double Controller::simulated_temperature() const {
+    logging::debug("simulate the temperature at tick {}", tick_);
     return 15.0 + util::math::power(1.05, tick_);
 }
 
-}  // namespace app
+}  // namespace krn::app

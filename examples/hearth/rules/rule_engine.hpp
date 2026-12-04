@@ -9,7 +9,7 @@
 
 #include "devices/device.hpp"
 
-namespace rules {
+namespace krn::rules {
 
 struct Reading {
     std::string sensor;
@@ -48,4 +48,4 @@ private:
     void* user_;
 };
 
-}  // namespace rules
+}  // namespace krn::rules

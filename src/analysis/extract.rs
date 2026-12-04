@@ -20,12 +20,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
 use clang::diagnostic::Severity;
 use clang::token::TokenKind;
 use clang::{Accessibility, Clang, Entity, EntityKind as K, Index, Linkage, Type, TypeKind};
 
+use super::by_name;
 use super::facts::{
     Access, CallFact, Callee, FlowFact, FnFact, FnKind, IndirectKind, LibraryCallFact, Loc,
     SlotFact, SlotKindFact, Span, TuFacts, TuSpec, Val, is_header,
@@ -87,10 +89,18 @@ impl Extractor<'_> {
         // for every warning flag only GCC knows.
         let mut args = spec.args.clone();
         args.push("-w".to_string());
+        // A header that is not found, or the 20th error, is fatal to clang:
+        // it then stops instantiating templates, and every later call that
+        // needs one (`start("x")` taking a `std::string`) goes unresolved.
+        // One missing library header easily causes twenty errors, so keep
+        // going after fatal errors and do not count errors at all.
+        args.push("-ferror-limit=0".to_string());
+        args.push("-Wno-fatal-errors".to_string());
         let parsed = index
             .parser(&spec.file)
             .arguments(&args)
             .skip_function_bodies(false)
+            .keep_going(true)
             .parse();
         match parsed {
             Err(err) => {
@@ -188,6 +198,235 @@ struct Walker<'f> {
     slot_keys: HashSet<String>,
     flows: HashSet<FlowFact>,
     static_inits: HashSet<String>,
+    /// Project files as code only (see `by_name::code_only`), for reading
+    /// declarations the compiler misread.
+    sources: HashMap<String, Option<Rc<SourceText>>>,
+    /// Inside a template, where calls may depend on template parameters.
+    /// Elsewhere a dependent call is clang's recovery from an error.
+    in_template: bool,
+}
+
+/// A file's code without comments and literals, and where its lines start.
+struct SourceText {
+    code: Vec<u8>,
+    line_starts: Vec<usize>,
+}
+
+impl SourceText {
+    fn new(text: &str) -> Self {
+        let code = by_name::code_only(text);
+        let line_starts = std::iter::once(0)
+            .chain(
+                code.iter()
+                    .enumerate()
+                    .filter(|(_, b)| **b == b'\n')
+                    .map(|(i, _)| i + 1),
+            )
+            .collect();
+        SourceText { code, line_starts }
+    }
+
+    /// Byte offset of a 1-based line and byte column.
+    fn offset(&self, line: u32, column: u32) -> Option<usize> {
+        let start = *self.line_starts.get((line as usize).checked_sub(1)?)?;
+        let offset = start + (column as usize).checked_sub(1)?;
+        (offset <= self.code.len()).then_some(offset)
+    }
+
+    /// 1-based line and column of a byte offset.
+    fn position(&self, offset: usize) -> (u32, u32) {
+        let line = self.line_starts.partition_point(|&s| s <= offset);
+        let column = offset - self.line_starts[line - 1] + 1;
+        (line as u32, column as u32)
+    }
+}
+
+/// The text after a declared name when it reads as a function declarator:
+/// `name(parameters) qualifiers { body }`, or the same ending in `;`.
+struct Declarator {
+    /// Offsets of `(` and its `)`.
+    parens: (usize, usize),
+    /// Offsets of the body's `{` and its `}`.
+    body: Option<(usize, usize)>,
+    /// Every parameter declares a name, as in `T x` or `A&&... a`, which an
+    /// expression in parentheses does not.
+    named_parameters: bool,
+    /// `void` stands right before the name.
+    after_void: bool,
+}
+
+impl Declarator {
+    fn read(source: &SourceText, at: &Loc, name: &str) -> Option<Declarator> {
+        let code = &source.code;
+        let start = source.offset(at.line, at.column)?;
+        let end = start + name.len();
+        if code.get(start..end)? != name.as_bytes() || code.get(end).is_some_and(|&b| is_word(b)) {
+            return None; // a name made by a macro
+        }
+        let open = skip_space(code, end);
+        if code.get(open) != Some(&b'(') {
+            return None;
+        }
+        let close = matching(code, open)?;
+        // Qualifiers, a trailing return type or a requires-clause lead to
+        // the body or to the end of the declaration.
+        let mut i = close + 1;
+        let body = loop {
+            i = skip_space(code, i);
+            match *code.get(i)? {
+                b'{' => break Some((i, matching(code, i)?)),
+                b';' => break None,
+                b'=' if code.get(i + 1) != Some(&b'=') => break None, // `= delete`
+                b'(' | b'[' => i = matching(code, i)? + 1,
+                b':' if code.get(i + 1) == Some(&b':') => i += 2,
+                b':' | b',' | b')' | b']' | b'}' => return None,
+                _ => i += 1,
+            }
+            if i > close + 400 {
+                return None;
+            }
+        };
+        let before = code[..start].trim_ascii_end();
+        let after_void = before.ends_with(b"void")
+            && !before[..before.len() - 4]
+                .last()
+                .is_some_and(|&b| is_word(b));
+        Some(Declarator {
+            parens: (open, close),
+            body,
+            named_parameters: named_parameters(&code[open + 1..close]),
+            after_void,
+        })
+    }
+
+    /// The parameters as written, on one line and shortened.
+    fn parameters(&self, source: &SourceText) -> String {
+        let (open, close) = self.parens;
+        let text = String::from_utf8_lossy(&source.code[open + 1..close]);
+        let mut out = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if out.chars().count() > 60 {
+            out = out.chars().take(59).collect::<String>() + "…";
+        }
+        out
+    }
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+fn skip_space(code: &[u8], mut i: usize) -> usize {
+    while code.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        i += 1;
+    }
+    i
+}
+
+/// The offset of the bracket that closes the one at `open`.
+fn matching(code: &[u8], open: usize) -> Option<usize> {
+    let close = match code.get(open)? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (i, &b) in code.iter().enumerate().skip(open) {
+        if b == code[open] {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a parenthesised list reads as parameter declarations that each
+/// name their parameter: `fmt::format_string<A...> f, A&&... a`, `T* p = 0`.
+/// Arguments of a variable's initialiser (`(a, b)`, `(&x)`) do not.
+fn named_parameters(list: &[u8]) -> bool {
+    const NOT_NAMES: &[&str] = &[
+        "auto", "bool", "char", "char8_t", "char16_t", "char32_t", "const", "double", "float",
+        "int", "long", "short", "signed", "unsigned", "void", "volatile", "wchar_t",
+    ];
+    const NOT_TYPES: &[&str] = &[
+        "and", "co_await", "co_yield", "delete", "new", "not", "or", "return", "sizeof", "throw",
+        "typeid",
+    ];
+    let mut parts: Vec<&[u8]> = Vec::new();
+    let mut depth = 0i32;
+    let mut from = 0;
+    for (i, &b) in list.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&list[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&list[from..]);
+    parts.iter().all(|part| {
+        // Without a default argument and array bounds.
+        let mut depth = 0i32;
+        let end = part
+            .iter()
+            .position(|&b| {
+                match b {
+                    b'(' | b'[' | b'{' | b'<' => depth += 1,
+                    b')' | b']' | b'}' | b'>' => depth -= 1,
+                    _ => {}
+                }
+                b == b'=' && depth == 0
+            })
+            .unwrap_or(part.len());
+        let mut part = part[..end].trim_ascii();
+        while part.ends_with(b"]") {
+            match part.iter().rposition(|&b| b == b'[') {
+                Some(i) => part = part[..i].trim_ascii_end(),
+                None => return false,
+            }
+        }
+        let name_start = part.iter().rposition(|&b| !is_word(b)).map_or(0, |i| i + 1);
+        let name = String::from_utf8_lossy(&part[name_start..]);
+        if name.is_empty()
+            || name.as_bytes()[0].is_ascii_digit()
+            || NOT_NAMES.contains(&name.as_ref())
+        {
+            return false;
+        }
+        let rest = part[..name_start].trim_ascii_end();
+        // What declares the name: a type (`T x`, `ns::T<A> x`), a pointer or
+        // reference to one (`T* x`, `T&& x`), or a pack (`A... x`).
+        let type_end = rest
+            .strip_suffix(b"...")
+            .or_else(|| rest.strip_suffix(b"&&"))
+            .or_else(|| rest.strip_suffix(b"&"))
+            .or_else(|| rest.strip_suffix(b"*"))
+            .map_or(rest, |r| r.trim_ascii_end());
+        let type_end = type_end
+            .strip_suffix(b"...")
+            .or_else(|| type_end.strip_suffix(b"&&"))
+            .or_else(|| type_end.strip_suffix(b"&"))
+            .map_or(type_end, |r| r.trim_ascii_end());
+        match type_end.last() {
+            Some(b'>') => true,
+            Some(&b) if is_word(b) => {
+                let word_start = type_end
+                    .iter()
+                    .rposition(|&b| !is_word(b))
+                    .map_or(0, |i| i + 1);
+                let word = String::from_utf8_lossy(&type_end[word_start..]);
+                !NOT_TYPES.contains(&word.as_ref())
+            }
+            _ => false,
+        }
+    })
 }
 
 impl<'f> Walker<'f> {
@@ -204,6 +443,8 @@ impl<'f> Walker<'f> {
             slot_keys: HashSet::new(),
             flows: HashSet::new(),
             static_inits: HashSet::new(),
+            sources: HashMap::new(),
+            in_template: false,
         }
     }
 
@@ -300,11 +541,17 @@ impl<'f> Walker<'f> {
             | K::ConversionFunction
             | K::FunctionTemplate => self.function(e, ctx),
             K::LambdaExpr => self.lambda(e, ctx),
+            K::FieldDecl | K::VarDecl | K::UnexposedDecl
+                if ctx.function.is_none() && self.misread_function(e) => {}
             K::FieldDecl => self.field(e, ctx),
             K::VarDecl => self.variable(e, ctx),
             K::UnexposedDecl => self.unexposed_declaration(e, ctx),
             K::CallExpr => {
                 self.call(e, ctx);
+                self.walk_children(e, ctx);
+            }
+            K::UnexposedExpr => {
+                self.recovered_call(e, ctx);
                 self.walk_children(e, ctx);
             }
             K::BinaryOperator => {
@@ -371,9 +618,11 @@ impl<'f> Walker<'f> {
             function: Some(key),
             initialiser: None,
         };
+        let outer = std::mem::replace(&mut self.in_template, is_templated(e));
         for child in e.get_children() {
             self.walk(child, &inner);
         }
+        self.in_template = outer;
     }
 
     fn lambda(&mut self, e: Entity<'_>, ctx: &Ctx) {
@@ -407,15 +656,20 @@ impl<'f> Walker<'f> {
             is_virtual: false,
             enclosing: ctx.function.clone(),
             body,
+            recovered: false,
         });
         self.parameters(operator, &key);
         let inner = Ctx {
             function: Some(key),
             initialiser: None,
         };
+        // A generic lambda is a template of its own.
+        let generic = self.in_template || operator.get_kind() == K::FunctionTemplate;
+        let outer = std::mem::replace(&mut self.in_template, generic);
         for child in e.get_children() {
             self.walk(child, &inner);
         }
+        self.in_template = outer;
     }
 
     fn function_fact(
@@ -466,6 +720,7 @@ impl<'f> Walker<'f> {
             } else {
                 None
             },
+            recovered: false,
         })
     }
 
@@ -706,9 +961,124 @@ impl<'f> Walker<'f> {
                 is_virtual: false,
                 enclosing: None,
                 body: None,
+                recovered: false,
             });
         }
         key
+    }
+
+    /// A project file as code only, read once per translation unit.
+    fn source(&mut self, file: &str) -> Option<Rc<SourceText>> {
+        if let Some(cached) = self.sources.get(file) {
+            return cached.clone();
+        }
+        let text = std::fs::read_to_string(self.root.join(file))
+            .ok()
+            .map(|t| Rc::new(SourceText::new(&t)));
+        self.sources.insert(file.to_string(), text.clone());
+        text
+    }
+
+    /// A function the compiler took for a variable. With `lib` unknown
+    /// (its header not found), clang cannot tell that `lib::type` is a
+    /// template, so `void f(lib::type<T> x) { … }` reads as a variable `f`
+    /// initialised with `lib::type < T > x`. It drops the body, and every
+    /// call to `f` with it. This reads the function back from the source
+    /// text, so that the search by name finds the calls in its body and
+    /// the calls to it. Returns whether `e` was such a function.
+    fn misread_function(&mut self, e: Entity<'_>) -> bool {
+        // Only declarations clang found fault with, `void` variables and
+        // variable templates (which may parse without fault) can be one.
+        let invalid = e.is_invalid_declaration();
+        let void_type = e
+            .get_type()
+            .is_some_and(|t| t.get_canonical_type().get_kind() == TypeKind::Void);
+        if !invalid && !void_type && e.get_kind() != K::UnexposedDecl {
+            return false;
+        }
+        let Some(name) = e.get_name().filter(|n| !n.is_empty()) else {
+            return false;
+        };
+        let Some(loc) = self.loc_of(&e) else {
+            return false;
+        };
+        let Some(source) = self.source(&loc.file) else {
+            return false;
+        };
+        let Some(declarator) = Declarator::read(&source, &loc, &name) else {
+            return false;
+        };
+        // No variable has type `void`, and no body follows a variable.
+        // Named parameters show a function only where clang found fault.
+        let void = void_type || declarator.after_void;
+        if declarator.body.is_none() && !void && !(invalid && declarator.named_parameters) {
+            return false;
+        }
+        let scopes = scope_names(e);
+        let qualified = qualified(&scopes, &name);
+        let anonymous = scopes.iter().any(|s| s == "(anonymous)");
+        let external = match e.get_linkage() {
+            Some(linkage) => linkage == Linkage::External,
+            None => !anonymous,
+        };
+        // Declaration and definition, in one file or in several, share the
+        // key; so do overloads, which a search by name cannot tell apart.
+        let key = if external {
+            format!("~{qualified}")
+        } else {
+            format!("~{}|{qualified}", loc.file)
+        };
+        let in_class = e
+            .get_semantic_parent()
+            .is_some_and(|p| is_class_kind(p.get_kind()));
+        let kind = match e.get_kind() {
+            _ if !in_class => FnKind::Free,
+            K::FieldDecl => FnKind::Method,
+            // A variable in a class is a static member.
+            _ => FnKind::StaticMethod,
+        };
+        let access = match e.get_accessibility() {
+            Some(Accessibility::Public) => Access::Public,
+            Some(Accessibility::Protected) => Access::Protected,
+            Some(Accessibility::Private) => Access::Private,
+            None => Access::None,
+        };
+        let parameters = declarator.parameters(&source);
+        let body = declarator.body.map(|(open, close)| {
+            let at = |offset: usize| {
+                let (line, column) = source.position(offset);
+                Loc {
+                    file: loc.file.clone(),
+                    line,
+                    column,
+                }
+            };
+            (at(open), at(close + 1))
+        });
+        crate::debug!(
+            "{}: {qualified} was misread as a variable; read from the source",
+            loc.key()
+        );
+        self.facts.functions.push(FnFact {
+            key,
+            signature: format!("{name}({parameters})"),
+            name,
+            qualified,
+            kind,
+            is_definition: body.is_some(),
+            in_interface: is_header(Path::new(&loc.file)),
+            loc,
+            external_linkage: external,
+            access,
+            in_detail_namespace: scopes
+                .iter()
+                .any(|s| DETAIL_NAMESPACES.contains(&s.as_str())),
+            is_virtual: false,
+            enclosing: None,
+            body,
+            recovered: true,
+        });
+        true
     }
 
     fn slot_fact(&mut self, fact: SlotFact) {
@@ -823,13 +1193,59 @@ impl<'f> Walker<'f> {
 
     // ----- calls -----------------------------------------------------------
 
-    fn call(&mut self, e: Entity<'_>, ctx: &Ctx) {
-        let Some(site) = self.loc_of(&e) else { return };
-        let caller = match (&ctx.function, &ctx.initialiser) {
+    /// The function a call at `site` belongs to: the enclosing one, or the
+    /// file's static initialisation outside functions.
+    fn caller(&mut self, ctx: &Ctx, site: &Loc) -> String {
+        match (&ctx.function, &ctx.initialiser) {
             (Some(function), _) => function.clone(),
             (None, Some(initialiser)) => self.static_init_function(&initialiser.clone()),
-            (None, None) => self.static_init_function(&site),
+            (None, None) => self.static_init_function(site),
+        }
+    }
+
+    /// A call clang could not finish checking, such as one whose argument
+    /// has a type from a header that was not found. clang keeps it as a
+    /// `RecoveryExpr` naming the callee; when that is one project function,
+    /// it is a direct call. Several overloads are left to the search by name.
+    fn recovered_call(&mut self, e: Entity<'_>, ctx: &Ctx) {
+        let Some((callee, args)) = recovery_parts(e) else {
+            return;
         };
+        let targets = named_functions(callee);
+        let mut keys: Vec<String> = Vec::new();
+        for target in &targets {
+            if self.in_project(target)
+                && !is_implicit(*target)
+                && let Some(key) = function_key(*target)
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        let Some(site) = self.loc_of(&e) else { return };
+        match (keys.as_slice(), targets.as_slice()) {
+            ([key], _) => {
+                let dynamic = callee.get_kind() == K::MemberRefExpr
+                    && targets.iter().any(|t| t.is_virtual_method());
+                let callee = Callee::Direct {
+                    key: key.clone(),
+                    dynamic,
+                };
+                let caller = self.caller(ctx, &site);
+                let args = self.eval_all(&args);
+                self.push_call(caller, callee, site, args, String::new());
+            }
+            ([], [target]) => {
+                let caller = self.caller(ctx, &site);
+                self.note_library_call(&caller, *target, &site);
+            }
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, e: Entity<'_>, ctx: &Ctx) {
+        let Some(site) = self.loc_of(&e) else { return };
+        let caller = self.caller(ctx, &site);
         match self.resolve_call(e) {
             CallShape::Direct { key, dynamic, args } => {
                 let args = self.eval_all(&args);
@@ -881,7 +1297,14 @@ impl<'f> Walker<'f> {
                 object,
                 args,
             } => {
-                self.note_library_call(&caller, target, &site);
+                // A value converted to a library type on its way into a
+                // parameter (a string literal into spdlog's format string)
+                // is the compiler's call: the caller names no library.
+                let conversion =
+                    is_constructor && matches!(args.as_slice(), [arg] if same_extent(e, *arg));
+                if !conversion {
+                    self.note_library_call(&caller, target, &site);
+                }
                 if !is_constructor && let Some(object) = object {
                     // Whatever goes into a library object (container,
                     // std::function, …) can come back out of it.
@@ -923,6 +1346,10 @@ impl<'f> Walker<'f> {
             Some(scope) => format!("{scope}::{name}"),
             None => name,
         };
+        // A project header included as a system header (`-isystem`) makes
+        // its functions look like a library's; the link step turns calls to
+        // them back into project calls, so each call counts, overloads too.
+        let in_project_file = self.loc_of(&target).is_some();
         let fact = LibraryCallFact {
             caller: caller.to_string(),
             library,
@@ -930,11 +1357,13 @@ impl<'f> Walker<'f> {
             site: site.clone(),
             key: function_key(target),
         };
-        if self.library_seen.insert((
-            fact.caller.clone(),
-            fact.library.clone(),
-            fact.function.clone(),
-        )) {
+        if in_project_file
+            || self.library_seen.insert((
+                fact.caller.clone(),
+                fact.library.clone(),
+                fact.function.clone(),
+            ))
+        {
             self.facts.library_calls.push(fact);
         }
     }
@@ -1086,15 +1515,20 @@ impl<'f> Walker<'f> {
                     }
                 }
             }
-            K::DeclRefExpr | K::OverloadedDeclRef => {
+            // `f(x)`, and `obj.f(x)` or `this->f(x)` (a member reference
+            // naming an overload set): a template argument in `x` leaves the
+            // overload to the instantiation.
+            K::DeclRefExpr | K::OverloadedDeclRef | K::MemberRefExpr => {
                 let candidates = overload_set(callee);
                 if candidates.is_empty() {
                     return CallShape::Unresolved;
                 }
+                let member = callee.get_kind() == K::MemberRefExpr;
                 let all_library = candidates.iter().all(|c| !self.in_project(c));
                 if all_library {
                     let name = candidates[0].get_name().unwrap_or_default();
-                    if matches!(name.as_str(), "invoke" | "invoke_r") && !args.is_empty() {
+                    if !member && matches!(name.as_str(), "invoke" | "invoke_r") && !args.is_empty()
+                    {
                         let function = args.remove(0);
                         let through = self.eval(function);
                         return CallShape::Indirect {
@@ -1103,7 +1537,14 @@ impl<'f> Walker<'f> {
                             args,
                         };
                     }
-                    return CallShape::Ignored;
+                    // Any overload names the library; what goes into a
+                    // library object can come back out of it.
+                    return CallShape::Library {
+                        target: candidates[0],
+                        is_constructor: false,
+                        object: if member { member_object(callee) } else { None },
+                        args,
+                    };
                 }
                 let mut keys: Vec<String> = Vec::new();
                 for candidate in candidates {
@@ -1114,9 +1555,23 @@ impl<'f> Walker<'f> {
                         keys.push(key);
                     }
                 }
-                CallShape::Dependent { keys, args }
+                if self.in_template {
+                    return CallShape::Dependent { keys, args };
+                }
+                // Outside a template, an argument of a type clang does not
+                // know (its header not found) left the call unresolved. One
+                // candidate is the callee; of several, the search by name
+                // keeps those in the caller's scope.
+                match <[String; 1]>::try_from(keys) {
+                    Ok([key]) => CallShape::Direct {
+                        key,
+                        dynamic: false,
+                        args,
+                    },
+                    Err(_) => CallShape::Unresolved,
+                }
             }
-            K::UnexposedExpr | K::MemberRefExpr => CallShape::Unresolved,
+            K::UnexposedExpr => CallShape::Unresolved,
             _ => {
                 let through = self.eval(callee);
                 if through.is_empty() {
@@ -1233,6 +1688,19 @@ impl<'f> Walker<'f> {
             return;
         }
         let depth = depth + 1;
+        if let Some((callee, _)) = recovery_parts(e) {
+            // A call clang could not check yields what its callee returns,
+            // not the callee.
+            let keys: BTreeSet<String> = named_functions(callee)
+                .into_iter()
+                .filter(|t| self.in_project(t))
+                .filter_map(function_key)
+                .collect();
+            if keys.len() == 1 {
+                out.extend(keys.into_iter().map(|k| Val::Slot(format!("R|{k}"))));
+            }
+            return;
+        }
         match e.get_kind() {
             K::DeclRefExpr | K::MemberRefExpr => match e.get_reference() {
                 Some(target) if is_function_kind(target.get_kind()) => {
@@ -1416,6 +1884,21 @@ fn is_class_kind(kind: K) -> bool {
     )
 }
 
+/// Whether a function is a template or a member of one, at any depth.
+fn is_templated(function: Entity<'_>) -> bool {
+    let mut current = Some(function);
+    while let Some(e) = current {
+        match e.get_kind() {
+            K::FunctionTemplate | K::ClassTemplate | K::ClassTemplatePartialSpecialization => {
+                return true;
+            }
+            K::TranslationUnit => return false,
+            _ => current = e.get_semantic_parent(),
+        }
+    }
+    false
+}
+
 fn is_lambda_class(class: Entity<'_>) -> bool {
     class.get_kind() == K::ClassDecl
         && class
@@ -1552,16 +2035,67 @@ fn lambda_operator(lambda: Entity<'_>) -> Option<Entity<'_>> {
     })
 }
 
-/// Skips implicit wrappers and parentheses.
+/// Skips implicit wrappers and parentheses. An unexposed expression that
+/// is wider than its first child, such as a call clang could not check, is
+/// no wrapper.
 fn strip(e: Entity<'_>) -> Entity<'_> {
     let mut e = e;
-    while matches!(e.get_kind(), K::UnexposedExpr | K::ParenExpr) {
-        match e.get_children().first() {
-            Some(child) => e = *child,
-            None => break,
+    while let Some(child) = e.get_children().first().copied() {
+        match e.get_kind() {
+            K::ParenExpr => e = child,
+            K::UnexposedExpr if same_extent(e, child) => e = child,
+            _ => break,
         }
     }
     e
+}
+
+fn same_extent(a: Entity<'_>, b: Entity<'_>) -> bool {
+    let offsets = |e: Entity<'_>| {
+        e.get_range().map(|r| {
+            (
+                r.get_start().get_file_location().offset,
+                r.get_end().get_file_location().offset,
+            )
+        })
+    };
+    offsets(a) == offsets(b)
+}
+
+/// The callee and arguments of a call clang kept only as a `RecoveryExpr`:
+/// an unexposed expression whose first child names a function, followed by
+/// `(`. An implicit conversion of a function name spans just the name.
+fn recovery_parts(e: Entity<'_>) -> Option<(Entity<'_>, Vec<Entity<'_>>)> {
+    if e.get_kind() != K::UnexposedExpr {
+        return None;
+    }
+    let children = e.get_children();
+    let callee = *children.first()?;
+    if !matches!(callee.get_kind(), K::MemberRefExpr | K::DeclRefExpr) {
+        return None;
+    }
+    let outer = e.get_range()?;
+    let callee_end = callee.get_range()?.get_end().get_file_location().offset;
+    if outer.get_end().get_file_location().offset <= callee_end {
+        return None;
+    }
+    let opens = outer
+        .tokenize()
+        .into_iter()
+        .find(|t| t.get_range().get_start().get_file_location().offset >= callee_end)
+        .is_some_and(|t| t.get_spelling() == "(");
+    if !opens || named_functions(callee).is_empty() {
+        return None;
+    }
+    Some((callee, children[1..].to_vec()))
+}
+
+/// The function a name refers to, or the overloads it may mean.
+fn named_functions(callee: Entity<'_>) -> Vec<Entity<'_>> {
+    match callee.get_reference() {
+        Some(target) if is_function_kind(target.get_kind()) => vec![target],
+        _ => overload_set(callee),
+    }
 }
 
 /// The object of `object.method(...)`, if spelled out.
@@ -1930,6 +2464,45 @@ pub fn library_name(header: &Path, include_dirs: &[PathBuf], packages: &[String]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_lists_differ_from_initialisers() {
+        let named = |list: &str| named_parameters(list.as_bytes());
+        assert!(named(
+            "spdlog::format_string_t<Args...> fmt, Args&&... args"
+        ));
+        assert!(named("ns::tmpl<int, ns::U> x"));
+        assert!(named("const ns::T& x, int n = 3, char* names[]"));
+        assert!(named("ns::T* p"));
+        assert!(!named(""));
+        assert!(!named("void"));
+        assert!(!named("&target"));
+        assert!(!named("a, b"));
+        assert!(!named("make<1>(x)"));
+        assert!(!named("unsigned int"));
+        assert!(!named("return x"));
+    }
+
+    #[test]
+    fn declarators_end_in_a_body_or_a_semicolon() {
+        let text = "namespace n {\nvoid f(lib::t<A...> a) const noexcept { g(); }\nint v(&x);\ntemplate <class T> void h(lib::t<T> x) -> void requires (sizeof(T) > 1);\n}\n";
+        let source = SourceText::new(text);
+        let at = |line: u32, column: u32| Loc {
+            file: "x.hpp".to_string(),
+            line,
+            column,
+        };
+        let f = Declarator::read(&source, &at(2, 6), "f").expect("a declarator");
+        let (open, close) = f.body.expect("a body");
+        assert_eq!(&text[open..=close], "{ g(); }");
+        assert!(f.after_void && f.named_parameters);
+        assert_eq!(f.parameters(&source), "lib::t<A...> a");
+        let v = Declarator::read(&source, &at(3, 5), "v").expect("a declarator");
+        assert!(v.body.is_none() && !v.after_void && !v.named_parameters);
+        let h = Declarator::read(&source, &at(4, 25), "h").expect("a declarator");
+        assert!(h.body.is_none() && h.after_void && h.named_parameters);
+        assert!(Declarator::read(&source, &at(2, 6), "g").is_none());
+    }
 
     #[test]
     fn libraries_are_named_after_their_headers() {

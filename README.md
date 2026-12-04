@@ -51,7 +51,10 @@ to fit, and press `Alt+Left` to go back.
 A call that the compiler could not resolve, for example in an inactive
 `#ifdef` block or in a file whose headers were not found, still shows up when
 its name matches a project function. It is drawn as a long grey dash and
-marked "by name".
+marked "by name". A function that clang misreads because a parameter type
+comes from a missing header, such as a logging wrapper's
+`info(spdlog::format_string_t<Args...> fmt, Args&&... args)`, is read from the
+source text instead, so the calls to it show up the same way.
 
 | One function | Everything that reaches one call |
 |---|---|

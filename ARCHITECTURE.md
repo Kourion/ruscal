@@ -96,6 +96,26 @@ the one nearest to the file when several do. It repeats this up to three
 times, because the headers it finds can include more. This works with a
 compilation database too, which may come from another machine.
 
+A header that stays missing, such as a library's that the build finds but the
+database does not mention, costs more than its own declarations:
+
+- clang stops instantiating templates after a fatal error or its twentieth
+  error, so every parse passes `-ferror-limit=0` and asks libclang to keep
+  going.
+- A function whose parameter type comes from the missing header, such as
+  `template <typename... Args> void info(spdlog::format_string_t<Args...> fmt,
+  Args&&... args)`, reads to clang as a variable with an initialiser. Its body
+  and every call to it vanish from the tree. ruscal reads such a declaration
+  again from the source text: the name, a parameter list whose entries name a
+  type and a parameter (an initialiser's arguments do not), then a body or
+  `;`. The function is kept, and the search by name finds the calls to it and
+  in it.
+- A call whose arguments clang could not check stays as a recovery
+  expression. If its callee names one project function, it is a direct call.
+- Outside a template, a call to an overload set that clang left unresolved is
+  a direct call when the set holds one project function. Several are left to
+  the search by name.
+
 | Call kind | Example | Resolved to |
 |---|---|---|
 | direct | `bus.publish(e)` | the callee. `make_unique<T>()` counts as a call to a constructor of `T` |
@@ -104,7 +124,7 @@ compilation database too, which may come from another machine.
 | member pointer | `(dev->*rule.then)()` | those functions and their overrides |
 | callable | `std::function`, a template parameter, `std::invoke` | the functions that can reach the callable |
 | direct | `parse(x)` on a local `struct { … } parse;` | the struct's `operator()` |
-| dependent | an unresolved call in a template | every project overload with that name |
+| dependent | `put(value)`, `this->put(value)` or `store.put(value)` with `value` of a template type | every project overload clang lists for that name |
 
 In a template, `*it++`, `a * b` and `char(c)` on a template parameter are
 calls to unknown operators or casts. ruscal counts them as unresolved and
@@ -114,7 +134,7 @@ operand, and a cast does not start with its callee.
 
 A call into a function that clang places in a system header, because the
 project passes its own directory with `-isystem`, still counts as a call to
-that project function.
+that project function, once for each call site.
 
 After a change, ruscal parses only the translation units that include a
 changed file. Editing one source file takes about half a second.
@@ -162,12 +182,12 @@ their own.
 
 | Written | Matches |
 |---|---|
-| `a::b::name(…)` | functions whose qualified name ends with `a::b::name`, or that it ends with, as `software::net::send` does with `net::send` in a crate called `software` |
-| `name(…)` | the functions of that name in the caller's own class or namespace, or in their parents, innermost first; else the only free function of that name |
-| `x.name(…)`, `p->name(…)` | a method of the caller's own class; else the only method of that name |
+| `a::b::name(…)` | functions whose qualified name ends with `a::b::name`, or that it ends with, as `software::net::send` does with `net::send` in a crate called `software`. A namespace alias in the file, as in `namespace log = krn::logging;`, is replaced first |
+| `name(…)` | the functions of that name in the caller's own class or namespace, or in their parents, innermost first; then in a namespace the file names in `using namespace`; else the only free function of that name |
+| `x.name(…)`, `p->name(…)` | a method of the caller's own class; then, on what `C::f()` returns, a method of `C`, as in `Logger::instance().get()`; else the only method of that name |
 
-An unqualified or member name that the project also calls in a library, such
-as `size` or `push_back`, matches nothing. Of several equal matches, ruscal
+The last step skips a name that the project also calls in a library, such as
+`size`, `push_back` or `get`. Of several equal matches, ruscal
 keeps those whose file is nearest to the caller's. A match becomes a call of
 kind "by name", drawn as a long grey dash, only where no other call joins the
 same two functions and the compiler saw no call of that name on that line.
@@ -197,7 +217,10 @@ Each call into code outside the project records only the library name.
 - C++ uses the header of the callee. The standard library is `std`, C and
   POSIX headers are `libc`, and other headers take their include directory's
   name. A matching `find_package` name from the project's CMake files wins, so
-  `pthread.h` becomes `Threads`.
+  `pthread.h` becomes `Threads`. A value that the compiler converts to a
+  library type on its way into a parameter, such as a string literal into
+  spdlog's format string, is no call of the caller's. A call in a template
+  that waits for its arguments' types still names its library.
 - Rust uses the crate, named after the direct dependency it comes through. The
   standard library crates are all `std`.
 
@@ -233,17 +256,23 @@ reads each waypoint as a corner and adds its own bends. Tags are child shapes of
 
 ## Sample projects
 
-`examples/hearth` is a C++ home-automation controller. Its cases include
-virtual dispatch, a C function pointer with a `void*` context, `std::function`
-in a map of vectors, a designated-initialiser table of pointers, a pointer to
-a virtual member function, an `extern "C"` callback, a constrained template,
+`examples/hearth` is a C++ home-automation controller, all of it in namespace
+`krn`. Its cases include virtual dispatch, a C function pointer with a
+`void*` context, `std::function` in a map of vectors, a designated-initialiser
+table of pointers, a pointer to a virtual member function, `extern "C"`
+functions in a namespace with a callback, a constrained template,
 `std::invoke`, static initialisation and a `find_package(Threads)` library.
+Its `logging` module wraps spdlog in a singleton with `debug`, `info` and
+`error` templates, and every other function logs: public ones at info,
+internal ones at debug, some errors too. Without spdlog's headers the
+templates read as variables to clang; ruscal finds the same calls either way,
+only of other kinds, and the tests pass with spdlog installed or not.
 
 `examples/hearth-split` is the same program in the split layout. Each
 module's public headers are in `include/<module>`, its sources in
 `src/<module>`, and the declarations of its internal helpers in
 `src/<module>/include`. The sources qualify every definition, as in
-`void devices::Lamp::turn_on()`, instead of opening a namespace block, and a
+`void krn::devices::Lamp::turn_on()`, instead of opening a namespace block, and a
 few helpers stay in anonymous namespaces. A test checks that every view of
 both versions shows the same boxes and arrows: the overview, each module, the
 pointer view, each function in focus and each indirect call. A second test

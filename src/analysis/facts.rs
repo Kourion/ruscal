@@ -125,6 +125,10 @@ pub struct FnFact {
     /// For definitions: where the body starts and ends, for the search of
     /// calls by name.
     pub body: Option<Span>,
+    /// Read from the source text because the compiler took the declaration
+    /// for something else: `void f(lib::type<T> x) { … }` with `lib`
+    /// unknown parses as a variable. Only calls found by name reach it.
+    pub recovered: bool,
 }
 
 /// Where a piece of source starts and ends.

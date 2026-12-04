@@ -11,9 +11,11 @@
 #include "devices/device.hpp"
 #include "rules/rule_engine.hpp"
 
+namespace krn::net {
 struct transport;
+}
 
-namespace app {
+namespace krn::app {
 
 class Controller {
 public:
@@ -43,9 +45,9 @@ private:
     core::EventBus bus_;
     core::Scheduler scheduler_;
     rules::RuleEngine rules_;
-    transport* link_ = nullptr;
+    net::transport* link_ = nullptr;
     std::vector<std::unique_ptr<devices::Device>> devices_;
     int tick_ = 0;
 };
 
-}  // namespace app
+}  // namespace krn::app

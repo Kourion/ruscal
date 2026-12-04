@@ -3,7 +3,7 @@
 
 #include <string>
 
-namespace app {
+namespace krn::app {
 
 class Controller;
 
@@ -12,4 +12,4 @@ using Step = void (*)(Controller&);
 
 void print_line(const std::string& line);
 
-}  // namespace app
+}  // namespace krn::app

@@ -1,7 +1,10 @@
 #include "devices/device.hpp"
 
-devices::Device::Device(std::string name) : name_(std::move(name)) {}
+krn::devices::Device::Device(std::string name) : name_(std::move(name)) {
+    logging::info("new device {}", name_);
+}
 
-void devices::Device::update(double dt) {
-    (void)dt;  // most devices have no time-dependent state
+void krn::devices::Device::update(double dt) {
+    // Most devices have no time-dependent state.
+    logging::info("update {} by {}", name_, dt);
 }

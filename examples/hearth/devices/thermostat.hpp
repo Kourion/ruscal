@@ -6,7 +6,7 @@
 
 #include "devices/device.hpp"
 
-namespace devices {
+namespace krn::devices {
 
 class Thermostat : public Device {
 public:
@@ -19,7 +19,10 @@ public:
     void update(double dt) override;
     std::string describe() const override;
 
-    double temperature() const { return temperature_; }
+    double temperature() const {
+        logging::info("temperature {}", temperature_);
+        return temperature_;
+    }
 
 private:
     double heat_flow(double t) const;
@@ -29,4 +32,4 @@ private:
     double temperature_ = 0.0;
 };
 
-}  // namespace devices
+}  // namespace krn::devices

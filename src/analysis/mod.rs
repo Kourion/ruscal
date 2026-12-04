@@ -523,6 +523,456 @@ int run(int argc) {
         assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
     }
 
+    /// Writes a project into a fresh temporary directory and analyses it.
+    fn analyse_files(name: &str, files: &[(&str, &str)], extra_args: &[String]) -> Program {
+        let root = std::env::temp_dir().join(format!("ruscal-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("writable");
+            std::fs::write(path, text).expect("writable");
+        }
+        let root = root.canonicalize().expect("exists");
+        let args = extra_args
+            .iter()
+            .map(|a| a.replace("{root}", &root.display().to_string()))
+            .collect();
+        let settings = Settings {
+            root: root.clone(),
+            compile_commands: None,
+            extra_args: args,
+            exclude: vec!["stub".to_string()],
+        };
+        let program = analyze_once(&settings).expect("the project analyses");
+        let _ = std::fs::remove_dir_all(&root);
+        program
+    }
+
+    /// Caller and callee of every call, by qualified name.
+    fn call_pairs(program: &Program) -> BTreeSet<(String, String)> {
+        let name = |id: model::FunctionId| program.functions[id].qualified.clone();
+        program
+            .calls
+            .iter()
+            .map(|c| (name(c.caller), name(c.callee)))
+            .collect()
+    }
+
+    /// A logging module in the style of a spdlog wrapper: a singleton and
+    /// `debug`, `info` and `error` templates taking spdlog's format string.
+    const LOGGING_PROJECT: &[(&str, &str)] = &[
+        (
+            "logging/logging.hpp",
+            r#"#pragma once
+#include <memory>
+#include <utility>
+#include <spdlog/spdlog.h>
+namespace krn::logging {
+class Logger {
+public:
+    static Logger& instance();
+    spdlog::logger& get();
+private:
+    Logger();
+    std::shared_ptr<spdlog::logger> logger_;
+};
+void init(const char* pattern);
+template <typename... Args>
+void debug(spdlog::format_string_t<Args...> fmt, Args&&... args) {
+    Logger::instance().get().debug(fmt, std::forward<Args>(args)...);
+}
+template <typename... Args>
+void info(spdlog::format_string_t<Args...> fmt, Args&&... args) {
+    Logger::instance().get().info(fmt, std::forward<Args>(args)...);
+}
+template <typename... Args>
+void error(spdlog::format_string_t<Args...> fmt, Args&&... args) {
+    Logger::instance().get().error(fmt, std::forward<Args>(args)...);
+}
+}  // namespace krn::logging
+"#,
+        ),
+        (
+            "logging/logging.cpp",
+            r#"#include "logging/logging.hpp"
+namespace krn::logging {
+Logger& Logger::instance() {
+    static Logger logger;
+    return logger;
+}
+spdlog::logger& Logger::get() { return *logger_; }
+Logger::Logger() : logger_(std::make_shared<spdlog::logger>()) {}
+void init(const char* pattern) { Logger::instance().get().set_pattern(pattern); }
+}  // namespace krn::logging
+"#,
+        ),
+        (
+            "core/engine.hpp",
+            r#"#pragma once
+#include <string>
+namespace krn::core {
+class Engine {
+public:
+    void start(const std::string& name);
+    int tick(int n);
+private:
+    void warm_up();
+    int step(int n);
+};
+int count();
+}  // namespace krn::core
+"#,
+        ),
+        (
+            "core/engine.cpp",
+            r#"#include "core/engine.hpp"
+#include "logging/logging.hpp"
+namespace krn::core {
+namespace {
+int clamp(int n) {
+    logging::debug("clamp {}", n);
+    return n < 0 ? 0 : n;
+}
+}  // namespace
+void Engine::start(const std::string& name) {
+    krn::logging::info("starting {}", name);
+    warm_up();
+}
+int Engine::tick(int n) {
+    logging::info("tick {}", n);
+    if (n > 100) {
+        namespace log = krn::logging;
+        log::error("too many ticks: {}", n);
+    }
+    return step(clamp(n));
+}
+void Engine::warm_up() { logging::debug("warm up"); }
+int Engine::step(int n) {
+    krn::logging::debug("step {}", n);
+    return n + 1;
+}
+int count() {
+    using namespace krn::logging;
+    info("count");
+    return 3;
+}
+}  // namespace krn::core
+"#,
+        ),
+        (
+            "app/main.cpp",
+            r#"#include "core/engine.hpp"
+#include "logging/logging.hpp"
+int main() {
+    krn::logging::init("%v");
+    krn::logging::info("main");
+    krn::core::Engine engine;
+    engine.start("x");
+    return engine.tick(krn::core::count());
+}
+"#,
+        ),
+        // A stand-in for spdlog, outside the project's modules.
+        (
+            "stub/spdlog/spdlog.h",
+            r#"#pragma once
+#include <string_view>
+namespace spdlog {
+template <typename... Args>
+using format_string_t = std::string_view;
+class logger {
+public:
+    template <typename... Args> void debug(format_string_t<Args...>, Args&&...) {}
+    template <typename... Args> void info(format_string_t<Args...>, Args&&...) {}
+    template <typename... Args> void error(format_string_t<Args...>, Args&&...) {}
+    void set_pattern(const char*) {}
+};
+}  // namespace spdlog
+"#,
+        ),
+    ];
+
+    #[test]
+    fn a_logging_wrapper_is_called_whether_its_library_is_found_or_not() {
+        let found = analyse_files(
+            "logging-found",
+            LOGGING_PROJECT,
+            &["-isystem{root}/stub".to_string()],
+        );
+        let missing = analyse_files("logging-missing", LOGGING_PROJECT, &[]);
+        assert!(
+            found.diagnostics.is_empty(),
+            "the stand-in parses: {:?}",
+            found.diagnostics
+        );
+        assert!(
+            missing
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("spdlog/spdlog.h")),
+            "{:?}",
+            missing.diagnostics
+        );
+        let pairs = call_pairs(&found);
+        assert_eq!(pairs, call_pairs(&missing));
+        // The templates reach the singleton's logger: by name, through the
+        // class whose static function returns it.
+        for level in ["debug", "info", "error"] {
+            assert!(
+                pairs.contains(&(
+                    format!("krn::logging::{level}"),
+                    "krn::logging::Logger::get".to_string()
+                )),
+                "{pairs:?}"
+            );
+        }
+        // A call into spdlog that waits for the template's arguments still
+        // names its library.
+        let spdlog = found.libraries.iter().position(|l| l == "spdlog");
+        assert!(
+            found.library_calls.iter().any(|c| Some(c.library) == spdlog
+                && found.functions[c.caller].qualified == "krn::logging::info"),
+            "{:?}",
+            found.library_calls
+        );
+        // Every public function of core logs at info, every internal one at
+        // debug, whichever way the calls were found.
+        for program in [&found, &missing] {
+            let core = program.module_by_path("core").expect("core");
+            for f in program.functions.iter().filter(|f| f.module == core) {
+                let level = match f.visibility {
+                    model::Visibility::Public => "krn::logging::info",
+                    model::Visibility::Internal => "krn::logging::debug",
+                };
+                assert!(
+                    pairs.contains(&(f.qualified.clone(), level.to_string())),
+                    "{} misses {level}: {pairs:?}",
+                    f.qualified
+                );
+            }
+            assert!(
+                pairs.contains(&(
+                    "krn::core::Engine::tick".into(),
+                    "krn::logging::error".into()
+                )),
+                "{pairs:?}"
+            );
+            assert!(
+                program.indirect_sites.is_empty(),
+                "{:?}",
+                program.indirect_sites
+            );
+        }
+        // With spdlog the compiler resolves the calls. Without it, the
+        // templates read as variables: they are read from the text, and
+        // the calls to them are found by name. Everything else resolves.
+        let kinds = |program: &Program, callee: &str| -> BTreeSet<model::CallKind> {
+            program
+                .calls
+                .iter()
+                .filter(|c| program.functions[c.callee].qualified == callee)
+                .map(|c| c.kind)
+                .collect()
+        };
+        assert_eq!(
+            kinds(&found, "krn::logging::info"),
+            BTreeSet::from([model::CallKind::Direct])
+        );
+        assert_eq!(
+            kinds(&missing, "krn::logging::info"),
+            BTreeSet::from([model::CallKind::ByName])
+        );
+        assert_eq!(
+            kinds(&missing, "krn::core::Engine::start"),
+            BTreeSet::from([model::CallKind::Direct]),
+            "a missing header does not stop the rest from resolving"
+        );
+    }
+
+    #[test]
+    fn member_calls_in_templates_reach_every_overload() {
+        let program = analyse_files(
+            "template-members",
+            &[
+                (
+                    "store/store.hpp",
+                    r#"#pragma once
+#include <vector>
+namespace krn::store {
+class Store {
+public:
+    void put(int x);
+    void put(double x);
+    template <typename T>
+    void add(T value) {
+        put(value);
+        this->put(value);
+        items_.push_back(value);
+    }
+private:
+    std::vector<double> items_;
+};
+template <typename T>
+void fill(Store& store, T value) {
+    store.put(value);
+}
+}  // namespace krn::store
+"#,
+                ),
+                (
+                    "store/store.cpp",
+                    "#include \"store/store.hpp\"\nnamespace krn::store {\nvoid Store::put(int x) { items_.push_back(x); }\nvoid Store::put(double x) { items_.push_back(x); }\n}\n",
+                ),
+                (
+                    "app/main.cpp",
+                    "#include \"store/store.hpp\"\nint main() {\n    krn::store::Store s;\n    s.add(1);\n    krn::store::fill(s, 2.0);\n}\n",
+                ),
+            ],
+            &[],
+        );
+        // `obj.put(value)` with `value` of a template type: either overload,
+        // as clang leaves it to the instantiation.
+        let calls = |caller: &str| -> BTreeSet<(String, model::CallKind)> {
+            program
+                .calls
+                .iter()
+                .filter(|c| program.functions[c.caller].qualified == caller)
+                .map(|c| (program.functions[c.callee].signature.clone(), c.kind))
+                .collect()
+        };
+        let both = BTreeSet::from([
+            ("put(int)".to_string(), model::CallKind::Dependent),
+            ("put(double)".to_string(), model::CallKind::Dependent),
+        ]);
+        assert_eq!(calls("krn::store::Store::add"), both);
+        assert_eq!(calls("krn::store::fill"), both);
+    }
+
+    #[test]
+    fn functions_with_unknown_parameter_types_keep_their_calls() {
+        let program = analyse_files(
+            "misread",
+            &[
+                (
+                    "lib/api.hpp",
+                    r#"#pragma once
+#include <fmt/format.h>
+#include <nlohmann/json.hpp>
+namespace krn::lib {
+void plain(ns::tmpl<1> x);
+void pair(ns::tmpl<int, ns::U> x) { plain(x); }
+template <class T> void typed(ns::tmpl<T> x) { plain(x); }
+template <class... A> int counted(fmt::format_string<A...> f, A&&... a) { return 0; }
+int known(const nlohmann::json& j);
+struct Box {
+    void open(nlohmann::json cfg);
+    template <typename... A>
+    static void say(fmt::format_string<A...> f, A&&... a) { known(1); }
+};
+}  // namespace krn::lib
+"#,
+                ),
+                (
+                    "lib/api.cpp",
+                    r#"#include "lib/api.hpp"
+namespace krn::lib {
+void plain(ns::tmpl<1> x) {}
+int known(const nlohmann::json& j) { return counted("{}", 1); }
+void Box::open(nlohmann::json cfg) {}
+}  // namespace krn::lib
+"#,
+                ),
+                (
+                    "app/main.cpp",
+                    r#"#include "lib/api.hpp"
+namespace lib = krn::lib;
+int main() {
+    nlohmann::json cfg;
+    krn::lib::Box box;
+    box.open(cfg);
+    lib::pair(cfg);
+    krn::lib::typed(cfg);
+    krn::lib::Box::say("x {}", 1);
+    return lib::known(cfg);
+}
+"#,
+                ),
+            ],
+            &[],
+        );
+        let pairs = call_pairs(&program);
+        let expected = [
+            ("main", "krn::lib::Box::open"),
+            ("main", "krn::lib::pair"),
+            ("main", "krn::lib::typed"),
+            ("main", "krn::lib::Box::say"),
+            ("main", "krn::lib::known"),
+            ("krn::lib::pair", "krn::lib::plain"),
+            ("krn::lib::typed", "krn::lib::plain"),
+            ("krn::lib::Box::say", "krn::lib::known"),
+            ("krn::lib::known", "krn::lib::counted"),
+        ];
+        for (caller, callee) in expected {
+            assert!(
+                pairs.contains(&(caller.to_string(), callee.to_string())),
+                "{caller} -> {callee} missing: {pairs:?}"
+            );
+        }
+        // Declaration and definition of a function read from the text are
+        // one function.
+        let plain = program
+            .functions
+            .iter()
+            .filter(|f| f.qualified == "krn::lib::plain")
+            .count();
+        assert_eq!(plain, 1);
+        assert!(
+            program.indirect_sites.is_empty(),
+            "{:?}",
+            program.indirect_sites
+        );
+    }
+
+    #[test]
+    fn project_headers_included_as_system_headers_keep_every_call() {
+        // googletest and CMake's imported targets put project headers on
+        // `-isystem`: clang then counts their functions as a library's.
+        let program = analyse_files(
+            "isystem",
+            &[
+                (
+                    "util/text.hpp",
+                    "#pragma once\nnamespace util {\ninline int join(int a) { return a; }\ninline int join(int a, int b) { return a + b; }\n}\n",
+                ),
+                (
+                    "util/text.cpp",
+                    "#include \"text.hpp\"\nnamespace util { int used() { return join(1); } }\n",
+                ),
+                (
+                    "app/main.cpp",
+                    "#include <text.hpp>\nint main() {\n    int a = util::join(1);\n    int b = util::join(1, 2);\n    return util::join(a, b) + util::join(b);\n}\n",
+                ),
+            ],
+            &["-isystem{root}/util".to_string()],
+        );
+        let sites: BTreeSet<(String, u32)> = program
+            .calls
+            .iter()
+            .filter(|c| program.functions[c.caller].qualified == "main")
+            .map(|c| (program.functions[c.callee].signature.clone(), c.site.line))
+            .collect();
+        let expected: BTreeSet<(String, u32)> = [
+            ("join(int)", 3),
+            ("join(int, int)", 4),
+            ("join(int, int)", 5),
+            ("join(int)", 5),
+        ]
+        .into_iter()
+        .map(|(s, l)| (s.to_string(), l))
+        .collect();
+        assert_eq!(sites, expected);
+    }
+
     #[test]
     fn cpp_function_values_reach_their_call_sites() {
         let settings = Settings {
@@ -548,56 +998,60 @@ int run(int argc) {
             (
                 "step(*this)",
                 &[
-                    "app::Controller::step_load_devices",
-                    "app::Controller::step_install_rules",
-                    "app::Controller::step_wire_events",
+                    "krn::app::Controller::step_load_devices",
+                    "krn::app::Controller::step_install_rules",
+                    "krn::app::Controller::step_wire_events",
                 ],
             ),
             (
                 "handler(event)",
                 &[
-                    "λ@controller.cpp:91",
-                    "λ@controller.cpp:92",
-                    "λ@controller.cpp:93",
+                    "λ@controller.cpp:103",
+                    "λ@controller.cpp:104",
+                    "λ@controller.cpp:105",
                 ],
             ),
             (
                 "task.run(task.context)",
-                &["λ@controller.cpp:97", "app::Controller::on_tick"],
+                &["λ@controller.cpp:109", "krn::app::Controller::on_tick"],
             ),
             (
                 "factory(name)",
-                &["devices::make_lamp", "devices::make_thermostat"],
+                &["krn::devices::make_lamp", "krn::devices::make_thermostat"],
             ),
             (
                 "sensor_()",
-                &["λ@controller.cpp:71", "devices::default_sensor"],
+                &["λ@controller.cpp:81", "krn::devices::default_sensor"],
             ),
             (
                 "t->on_message(message.c_str(),t->user)",
-                &["app::Controller::on_message"],
+                &["krn::app::Controller::on_message"],
             ),
             (
                 "rule.when(reading)",
-                &["rules::too_cold", "rules::too_hot", "rules::always"],
+                &[
+                    "krn::rules::too_cold",
+                    "krn::rules::too_hot",
+                    "krn::rules::always",
+                ],
             ),
             (
                 "resolve_(rule.device,user_)",
-                &["app::Controller::resolve_device"],
+                &["krn::app::Controller::resolve_device"],
             ),
             (
                 "(device->*rule.then)()",
                 &[
-                    "devices::Lamp::turn_on",
-                    "devices::Lamp::turn_off",
-                    "devices::Thermostat::turn_on",
-                    "devices::Thermostat::turn_off",
+                    "krn::devices::Lamp::turn_on",
+                    "krn::devices::Lamp::turn_off",
+                    "krn::devices::Thermostat::turn_on",
+                    "krn::devices::Thermostat::turn_off",
                 ],
             ),
-            ("f(a)", &["λ@thermostat.cpp:26"]),
-            ("f(b)", &["λ@thermostat.cpp:26"]),
-            ("f(a+i*h)", &["λ@thermostat.cpp:26"]),
-            ("std::invoke(f,i)", &["λ@controller.cpp:148"]),
+            ("f(a)", &["λ@thermostat.cpp:32"]),
+            ("f(b)", &["λ@thermostat.cpp:32"]),
+            ("f(a+i*h)", &["λ@thermostat.cpp:32"]),
+            ("std::invoke(f,i)", &["λ@controller.cpp:169"]),
         ];
         assert_eq!(sites.len(), expected.len(), "{sites:?}");
         for (text, targets) in expected {

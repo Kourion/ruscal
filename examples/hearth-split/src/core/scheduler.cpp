@@ -1,6 +1,7 @@
 #include "core/scheduler.hpp"
 
-void core::Scheduler::add_task(const std::string& name, TaskFn fn, void* context, int period) {
+void krn::core::Scheduler::add_task(const std::string& name, TaskFn fn, void* context, int period) {
+    logging::info("add the task {}, every {} ticks", name, period);
     Task task;
     task.name = name;
     task.run = fn;  // the pointer is stored in the field Task::run
@@ -9,11 +10,13 @@ void core::Scheduler::add_task(const std::string& name, TaskFn fn, void* context
     tasks_.push_back(task);
 }
 
-bool core::Scheduler::due(const Task& task) const {
+bool krn::core::Scheduler::due(const Task& task) const {
+    logging::debug("is {} due?", task.name);
     return task.period > 0 && ticks_ % task.period == 0;
 }
 
-void core::Scheduler::tick() {
+void krn::core::Scheduler::tick() {
+    logging::info("tick {}", ticks_ + 1);
     ++ticks_;
     for (Task& task : tasks_) {
         if (due(task)) {

@@ -5,7 +5,9 @@
 #include <string>
 #include <vector>
 
-namespace core {
+#include "logging/logging.hpp"
+
+namespace krn::core {
 
 using TaskFn = void (*)(void* context);
 
@@ -20,7 +22,10 @@ class Scheduler {
 public:
     void add_task(const std::string& name, TaskFn fn, void* context, int period = 1);
     void tick();
-    int ticks() const { return ticks_; }
+    int ticks() const {
+        logging::info("{} ticks so far", ticks_);
+        return ticks_;
+    }
 
 private:
     bool due(const Task& task) const;
@@ -29,4 +34,4 @@ private:
     int ticks_ = 0;
 };
 
-}  // namespace core
+}  // namespace krn::core

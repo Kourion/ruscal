@@ -521,9 +521,27 @@ struct Builder {
 
 impl Builder {
     fn merge_functions(&mut self, units: &[&TuFacts]) {
+        // A declaration read from the text where one translation unit
+        // misread it may parse in another, with its headers found: the
+        // parsed one stands.
+        let parsed: HashSet<(&str, &str, u32)> = units
+            .iter()
+            .flat_map(|u| &u.functions)
+            .filter(|f| !f.recovered)
+            .map(|f| (f.qualified.as_str(), f.loc.file.as_str(), f.loc.line))
+            .collect();
         let mut merged: BTreeMap<&str, Vec<&FnFact>> = BTreeMap::new();
         for unit in units {
             for fact in &unit.functions {
+                if fact.recovered
+                    && parsed.contains(&(
+                        fact.qualified.as_str(),
+                        fact.loc.file.as_str(),
+                        fact.loc.line,
+                    ))
+                {
+                    continue;
+                }
                 merged.entry(fact.key.as_str()).or_default().push(fact);
             }
         }
@@ -677,6 +695,7 @@ impl Builder {
                 continue;
             };
             let code = by_name::code_only(&text);
+            let file_scopes = by_name::file_scopes(&code);
             let line_starts: Vec<usize> = std::iter::once(0)
                 .chain(
                     code.iter()
@@ -718,7 +737,7 @@ impl Builder {
                     }
                     // Of equal matches, the ones nearest in the directory
                     // tree: two programs in one repository may share names.
-                    let matches = index.resolve(&written, &scope);
+                    let matches = index.resolve(&written, &scope, &file_scopes);
                     let nearness = |i: usize| {
                         let theirs = &self.functions[callable[i]].location.file;
                         file.split('/')

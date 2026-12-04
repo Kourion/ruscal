@@ -31,7 +31,7 @@ pub struct Args {
     pub exclude: Vec<String>,
 
     /// View to start in: "modules", "module:<dir>[#<qualified function>]" or
-    /// "pointers[#<file:line>]", e.g. --open "module:core#core::Scheduler::tick".
+    /// "pointers[#<file:line>]", e.g. --open "module:core#krn::core::Scheduler::tick".
     #[arg(long, value_name = "VIEW")]
     pub open: Option<String>,
 
