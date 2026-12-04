@@ -90,6 +90,12 @@ file with `-I` for the root, for `include/` and for every `include/` directory
 between the file and the root. Every parse adds `-w`, because clang would
 print a warning for each warning flag that only GCC knows.
 
+When clang reports an `#include` it cannot find, and a project directory
+holds that path, ruscal parses the file again with `-I` for that directory,
+the one nearest to the file when several do. It repeats this up to three
+times, because the headers it finds can include more. This works with a
+compilation database too, which may come from another machine.
+
 | Call kind | Example | Resolved to |
 |---|---|---|
 | direct | `bus.publish(e)` | the callee. `make_unique<T>()` counts as a call to a constructor of `T` |
@@ -105,6 +111,10 @@ calls to unknown operators or casts. ruscal counts them as unresolved and
 does not list them as indirect call sites. It tells them apart from a call
 through a value by their shape: an operator's first child is its first
 operand, and a cast does not start with its callee.
+
+A call into a function that clang places in a system header, because the
+project passes its own directory with `-isystem`, still counts as a call to
+that project function.
 
 After a change, ruscal parses only the translation units that include a
 changed file. Editing one source file takes about half a second.
@@ -131,12 +141,36 @@ A closure that is stored, returned or passed to project code becomes a
 function of its own, shown as λ. A closure passed straight to library code,
 such as an iterator adapter or `thread::spawn`, stays part of its function.
 ruscal leaves out `#[cfg(test)]` code. It does not run procedural macros or
-build scripts.
+build scripts. Files below a directory named `target` are skipped only when
+that directory is a Cargo build directory, so a module may be called
+`target`.
 
 The workspace stays loaded between runs. The first analysis of ruscal's own
 code takes about 15 seconds, and later edits take 0.5 to 2 seconds.
 
 ![Function values in the Rust sample](docs/rust-pointers.png)
+
+## Calls found by name
+
+The compilers resolve only the code they compile. A file that does not
+compile cleanly, code in an inactive `#if` block, and macros rust-analyzer
+cannot expand all hold calls that nobody resolves. `by_name` reads the body of
+every function as text, with comments, strings and preprocessor lines blanked
+out and `#if 0` blocks removed, and finds each `name(`, `a::b::name(` and
+`x.name(` in it. Lambdas and closures inside a body are read as functions of
+their own.
+
+| Written | Matches |
+|---|---|
+| `a::b::name(…)` | functions whose qualified name ends with `a::b::name`, or that it ends with, as `software::net::send` does with `net::send` in a crate called `software` |
+| `name(…)` | the functions of that name in the caller's own class or namespace, or in their parents, innermost first; else the only free function of that name |
+| `x.name(…)`, `p->name(…)` | a method of the caller's own class; else the only method of that name |
+
+An unqualified or member name that the project also calls in a library, such
+as `size` or `push_back`, matches nothing. Of several equal matches, ruscal
+keeps those whose file is nearest to the caller's. A match becomes a call of
+kind "by name", drawn as a long grey dash, only where no other call joins the
+same two functions and the compiler saw no call of that name on that line.
 
 ## Function-pointer tracking
 

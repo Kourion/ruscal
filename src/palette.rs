@@ -183,6 +183,11 @@ pub fn edge(style: EdgeStyle) -> EdgeLook {
             width: 1.2,
             dash: Some((1.5, 3.5)),
         },
+        EdgeStyle::ByName => EdgeLook {
+            color: TEXT_DIM,
+            width: 1.3,
+            dash: Some((7.0, 3.0)),
+        },
         EdgeStyle::Defines => EdgeLook {
             color: TEXT_FAINT,
             width: 1.0,

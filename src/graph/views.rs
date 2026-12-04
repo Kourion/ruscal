@@ -949,6 +949,7 @@ fn call_style(kind: CallKind) -> EdgeStyle {
         CallKind::FunctionPointer | CallKind::MemberPointer => EdgeStyle::Pointer,
         CallKind::Callable => EdgeStyle::Callable,
         CallKind::Dependent => EdgeStyle::Dependent,
+        CallKind::ByName => EdgeStyle::ByName,
     }
 }
 

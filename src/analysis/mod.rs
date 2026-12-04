@@ -8,6 +8,8 @@
 //! - `facts`     the raw-fact vocabulary shared by the modules above/below
 //! - `points_to` a generic solver for "which functions can reach which slot"
 //! - `link`      merges all facts into a program around the solver
+//! - `by_name`   finds calls by name in the source text, for code the
+//!   compilers could not resolve
 //!
 //! This file only sequences them. It keeps the facts of every translation
 //! unit (and of the Rust workspace), so after a file change only the affected
@@ -17,6 +19,7 @@
 //! Entry points: [`analyze_once`] for one-shot use and [`spawn`] for the
 //! long-running analysis thread fed by file-change batches.
 
+mod by_name;
 mod extract;
 mod facts;
 mod link;
@@ -185,6 +188,7 @@ impl Session {
         self.cache
             .retain(|file, _| units.iter().any(|u| &u.file == file));
         let mut parsed = 0;
+        let mut headers: Option<Vec<PathBuf>> = None;
         for spec in &units {
             let stale = match (self.cache.get(&spec.file), changed) {
                 (None, _) | (_, None) => true,
@@ -195,7 +199,40 @@ impl Session {
             if !stale {
                 continue;
             }
-            let facts = extractor.extract(&project.root, spec, &project.packages);
+            let mut facts = extractor.extract(&project.root, spec, &project.packages);
+            // Headers the compiler did not find, but the project has: parse
+            // again with their directories, a few rounds deep, since the
+            // headers found may include more.
+            let mut adjusted = spec.clone();
+            for _ in 0..3 {
+                let missing = missing_includes(&facts);
+                if missing.is_empty() {
+                    break;
+                }
+                let headers =
+                    headers.get_or_insert_with(|| project::headers(&project.root, &s.exclude));
+                let mut added = Vec::new();
+                for include in missing {
+                    if let Some(dir) =
+                        project::include_dir_for(&project.root, headers, &include, &spec.file)
+                    {
+                        let flag = format!("-I{}", dir.display());
+                        if !adjusted.args.contains(&flag) {
+                            added.push(include);
+                            adjusted.args.push(flag);
+                        }
+                    }
+                }
+                if added.is_empty() {
+                    break;
+                }
+                crate::debug!(
+                    "{}: found {} in the project; parsing again",
+                    spec.file.display(),
+                    added.join(", ")
+                );
+                facts = extractor.extract(&project.root, &adjusted, &project.packages);
+            }
             crate::debug!(
                 "{}: {} functions, {} calls, {} flows in {:.2}s",
                 spec.file.display(),
@@ -258,17 +295,34 @@ impl Session {
         let solution = points_to::solve(&linked.problem);
         let program = link::assemble(linked, &solution, &project.root, self.generation);
         info!(
-            "generation {}: parsed {parsed}/{} units, {} modules, {} functions, {} calls, {} indirect sites ({:.2}s)",
+            "generation {}: parsed {parsed}/{} units, {} modules, {} functions, {} calls ({} found by name only), {} indirect sites ({:.2}s)",
             program.generation,
             project.units.len(),
             program.modules.len(),
             program.functions.len(),
             program.calls.len(),
+            program.stats.by_name_calls,
             program.indirect_sites.len(),
             started.elapsed().as_secs_f64()
         );
         Ok(program)
     }
+}
+
+/// Headers named in "'x/y.hpp' file not found" diagnostics.
+fn missing_includes(facts: &TuFacts) -> Vec<String> {
+    let mut out: Vec<String> = facts
+        .diagnostics
+        .iter()
+        .filter(|(_, message)| message.ends_with("file not found"))
+        .filter_map(|(_, message)| {
+            let inner = message.strip_prefix('\'')?;
+            Some(inner[..inner.find('\'')?].to_string())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// `path` relative to `root`, `/`-separated; works for deleted files too.
@@ -408,6 +462,65 @@ int main() {
                 .map(|f| &f.qualified)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn calls_survive_missing_include_paths_and_inactive_code() {
+        // `#include "other.hpp"` from another module, with no -I for it,
+        // and a call that only a build with FEATURE_X compiles.
+        let root = std::env::temp_dir().join(format!("ruscal-test-by-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("app")).expect("writable");
+        std::fs::create_dir_all(root.join("othermodule")).expect("writable");
+        let write =
+            |path: &str, text: &str| std::fs::write(root.join(path), text).expect("writable");
+        write(
+            "othermodule/other.hpp",
+            "#pragma once\nnamespace software::othermodule {\nint somefunc();\nint guarded();\n}\n",
+        );
+        write(
+            "othermodule/other.cpp",
+            "#include \"other.hpp\"\nnamespace software::othermodule {\nint somefunc() { return 1; }\nint guarded() { return 2; }\n}\n",
+        );
+        write(
+            "app/main.cpp",
+            r#"#include "other.hpp"
+namespace software::app {
+int run(int argc) {
+    if (argc > 1) {
+        return software::othermodule::somefunc();
+    }
+#ifdef FEATURE_X
+    software::othermodule::guarded();
+#endif
+    return 0;
+}
+}
+"#,
+        );
+        let settings = Settings {
+            root: root.canonicalize().expect("exists"),
+            compile_commands: None,
+            extra_args: Vec::new(),
+            exclude: Vec::new(),
+        };
+        let program = analyze_once(&settings).expect("the sample analyses");
+        let _ = std::fs::remove_dir_all(&root);
+        let name = |id: model::FunctionId| program.functions[id].qualified.as_str();
+        let calls: BTreeSet<(&str, model::CallKind)> = program
+            .calls
+            .iter()
+            .filter(|c| name(c.caller) == "software::app::run")
+            .map(|c| (name(c.callee), c.kind))
+            .collect();
+        let expected: BTreeSet<(&str, model::CallKind)> = [
+            ("software::othermodule::somefunc", model::CallKind::Direct),
+            ("software::othermodule::guarded", model::CallKind::ByName),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(calls, expected);
+        assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
     }
 
     #[test]

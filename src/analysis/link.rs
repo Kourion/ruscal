@@ -26,8 +26,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use super::by_name;
 use super::facts::{
-    Access, CallFact, Callee, FnFact, FnKind, IndirectKind, Loc, SlotKindFact, TuFacts, Val,
+    Access, CallFact, Callee, FnFact, FnKind, IndirectKind, Loc, SlotKindFact, Span, TuFacts, Val,
 };
 use super::points_to::{Dispatch, Node, Operand, Problem, Solution, Value};
 use crate::model::{
@@ -48,6 +49,8 @@ pub struct Linked {
     flow_sites: HashMap<(Node, Node), Location>,
     seed_sites: HashMap<(Node, Value), Location>,
     sites: Vec<PendingSite>,
+    /// Calls found by name, kept where no other call joins the same pair.
+    by_name: Vec<Call>,
     diagnostics: Vec<Diagnostic>,
     stats: Stats,
 }
@@ -97,7 +100,9 @@ pub fn prepare(root: &Path, units: &[&TuFacts]) -> Linked {
         }
     }
     builder.finish_problem();
-    let (libraries, library_calls) = library_calls(units, &builder.function_ids);
+    let (libraries, library_calls, promoted) = library_calls(units, &builder.function_ids);
+    builder.calls.extend(promoted);
+    let by_name = builder.calls_by_name(root, units);
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut seen = HashSet::new();
     for unit in units {
@@ -115,8 +120,8 @@ pub fn prepare(root: &Path, units: &[&TuFacts]) -> Linked {
         files: builder.modules.iter().map(|m| m.files.len()).sum(),
         parse_seconds: units.iter().map(|u| u.parse_seconds).sum(),
         unresolved_calls: units.iter().map(|u| u.unresolved_calls).sum(),
+        by_name_calls: 0,
     };
-    let _ = root;
     Linked {
         problem: builder.problem,
         libraries,
@@ -129,6 +134,7 @@ pub fn prepare(root: &Path, units: &[&TuFacts]) -> Linked {
         flow_sites: builder.flow_sites,
         seed_sites: builder.seed_sites,
         sites: builder.sites,
+        by_name,
         diagnostics,
         stats,
     }
@@ -148,8 +154,9 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
         flow_sites,
         seed_sites,
         sites,
+        by_name,
         diagnostics,
-        stats,
+        mut stats,
     } = linked;
 
     let slots: Vec<Slot> = nodes
@@ -231,8 +238,17 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
             targets,
         });
     }
+    let joined: HashSet<(FunctionId, FunctionId)> =
+        calls.iter().map(|c| (c.caller, c.callee)).collect();
+    let before = calls.len();
+    calls.extend(
+        by_name
+            .into_iter()
+            .filter(|c| c.caller != c.callee && !joined.contains(&(c.caller, c.callee))),
+    );
     let mut seen = HashSet::new();
     calls.retain(|c| seen.insert((c.caller, c.callee, c.kind, c.site.clone())));
+    stats.by_name_calls = calls.len().saturating_sub(before);
     calls.sort_by(|a, b| (a.caller, a.callee, &a.site).cmp(&(b.caller, b.callee, &b.site)));
     indirect_sites.sort_by(|a, b| a.site.cmp(&b.site));
 
@@ -253,17 +269,30 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
 }
 
 /// The libraries called, sorted, and one call per (caller, library, function).
+/// Also the calls to project functions that a system header made look like
+/// library calls, as direct calls.
 fn library_calls(
     units: &[&TuFacts],
     ids: &HashMap<String, FunctionId>,
-) -> (Vec<String>, Vec<LibraryCall>) {
+) -> (Vec<String>, Vec<LibraryCall>, Vec<Call>) {
     let mut seen = HashSet::new();
     let mut found: Vec<(FunctionId, &str, &str, &Loc)> = Vec::new();
+    let mut promoted = Vec::new();
     for unit in units {
         for call in &unit.library_calls {
             let Some(&caller) = ids.get(&call.caller) else {
                 continue;
             };
+            if let Some(&callee) = call.key.as_ref().and_then(|k| ids.get(k)) {
+                promoted.push(Call {
+                    caller,
+                    callee,
+                    kind: CallKind::Direct,
+                    site: location(&call.site),
+                    via: None,
+                });
+                continue;
+            }
             if seen.insert((caller, call.library.as_str(), call.function.as_str())) {
                 found.push((caller, &call.library, &call.function, &call.site));
             }
@@ -289,7 +318,7 @@ fn library_calls(
     calls.sort_by(|a, b| {
         (a.caller, a.library, &a.function).cmp(&(b.caller, b.library, &b.function))
     });
-    (libraries, calls)
+    (libraries, calls, promoted)
 }
 
 // ----- modules ---------------------------------------------------------------
@@ -486,6 +515,8 @@ struct Builder {
     site_keys: HashMap<(String, Loc), String>,
     /// Parameters whose contents flow back to the arguments.
     out_parameters: HashSet<String>,
+    /// Per function: where its body starts and ends.
+    bodies: Vec<Option<Span>>,
 }
 
 impl Builder {
@@ -496,7 +527,7 @@ impl Builder {
                 merged.entry(fact.key.as_str()).or_default().push(fact);
             }
         }
-        let mut drafts: Vec<(String, Function, Option<String>)> = Vec::new();
+        let mut drafts: Vec<(String, Function, Option<String>, Option<Span>)> = Vec::new();
         for (key, facts) in &merged {
             let best = facts
                 .iter()
@@ -549,7 +580,11 @@ impl Builder {
                 overridden_by: Vec::new(),
             };
             let enclosing = facts.iter().find_map(|f| f.enclosing.clone());
-            drafts.push((module_path, function, enclosing));
+            let body = best
+                .body
+                .clone()
+                .or_else(|| facts.iter().find_map(|f| f.body.clone()));
+            drafts.push((module_path, function, enclosing, body));
         }
         drafts.sort_by(|a, b| {
             (
@@ -573,10 +608,142 @@ impl Builder {
             .map(|(i, d)| (d.1.key.clone(), i))
             .collect();
         let enclosing: Vec<Option<String>> = drafts.iter().map(|d| d.2.clone()).collect();
+        self.bodies = drafts.iter().map(|d| d.3.clone()).collect();
         self.functions = drafts.into_iter().map(|d| d.1).collect();
         for (function, enclosing) in self.functions.iter_mut().zip(enclosing) {
             function.enclosing = enclosing.and_then(|k| self.function_ids.get(&k).copied());
         }
+    }
+
+    /// Calls written in function bodies that name a project function, for
+    /// code the compilers did not resolve; see [`by_name`].
+    fn calls_by_name(&self, root: &Path, units: &[&TuFacts]) -> Vec<Call> {
+        let last = |qualified: &str| by_name::segments(qualified).pop().unwrap_or_default();
+        // Names already called at a line (calls may start a few lines
+        // before their name, as in `object\n.method()`).
+        let mut covered: HashSet<(&str, u32, String)> = HashSet::new();
+        for call in &self.calls {
+            let name = last(&self.functions[call.callee].qualified);
+            covered.insert((call.site.file.as_str(), call.site.line, name));
+        }
+        for site in &self.sites {
+            let callee = site.text.split('(').next().unwrap_or_default();
+            let name = callee
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or_default();
+            covered.insert((site.site.file.as_str(), site.site.line, name.to_string()));
+        }
+        let mut library_names = HashSet::new();
+        for unit in units {
+            for call in &unit.library_calls {
+                let name = last(&call.function);
+                covered.insert((call.site.file.as_str(), call.site.line, name.clone()));
+                library_names.insert(name);
+            }
+        }
+
+        let callable: Vec<FunctionId> = (0..self.functions.len())
+            .filter(|&id| {
+                !matches!(
+                    self.functions[id].kind,
+                    FunctionKind::Lambda | FunctionKind::StaticInit | FunctionKind::Destructor
+                )
+            })
+            .collect();
+        let index = by_name::Index::new(
+            callable
+                .iter()
+                .map(|&id| by_name::Candidate {
+                    segments: by_name::segments(&self.functions[id].qualified),
+                    method: self.functions[id].kind != FunctionKind::Free,
+                })
+                .collect(),
+            library_names,
+        );
+
+        let mut by_file: BTreeMap<&str, Vec<(FunctionId, &Loc, &Loc)>> = BTreeMap::new();
+        for (id, body) in self.bodies.iter().enumerate() {
+            if let Some((start, end)) = body {
+                by_file
+                    .entry(start.file.as_str())
+                    .or_default()
+                    .push((id, start, end));
+            }
+        }
+        let mut found = Vec::new();
+        for (file, bodies) in by_file {
+            let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+                continue;
+            };
+            let code = by_name::code_only(&text);
+            let line_starts: Vec<usize> = std::iter::once(0)
+                .chain(
+                    code.iter()
+                        .enumerate()
+                        .filter(|(_, b)| **b == b'\n')
+                        .map(|(i, _)| i + 1),
+                )
+                .collect();
+            let offset = |loc: &Loc| {
+                let line = (loc.line as usize).clamp(1, line_starts.len());
+                (line_starts[line - 1] + (loc.column as usize).saturating_sub(1)).min(code.len())
+            };
+            let spans: Vec<(FunctionId, usize, usize)> = bodies
+                .iter()
+                .map(|&(id, start, end)| (id, offset(start), offset(end)))
+                .filter(|(_, a, b)| a < b)
+                .collect();
+            for &(caller, from, to) in &spans {
+                let holes: Vec<(usize, usize)> = spans
+                    .iter()
+                    .filter(|&&(other, a, b)| other != caller && from <= a && b <= to)
+                    .map(|&(_, a, b)| (a, b))
+                    .collect();
+                let mut scope_owner = caller;
+                while self.functions[scope_owner].kind == FunctionKind::Lambda
+                    && let Some(outer) = self.functions[scope_owner].enclosing
+                {
+                    scope_owner = outer;
+                }
+                let scope = by_name::segments(&self.functions[scope_owner].qualified);
+                for written in by_name::calls_in(&code, from, to, &holes) {
+                    let name = written.path.last().cloned().unwrap_or_default();
+                    let lines = written.line.saturating_sub(3)..=written.line;
+                    if lines
+                        .clone()
+                        .any(|line| covered.contains(&(file, line, name.clone())))
+                    {
+                        continue;
+                    }
+                    // Of equal matches, the ones nearest in the directory
+                    // tree: two programs in one repository may share names.
+                    let matches = index.resolve(&written, &scope);
+                    let nearness = |i: usize| {
+                        let theirs = &self.functions[callable[i]].location.file;
+                        file.split('/')
+                            .zip(theirs.split('/'))
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                    };
+                    let nearest = matches.iter().map(|&i| nearness(i)).max().unwrap_or(0);
+                    for i in matches.into_iter().filter(|&i| nearness(i) == nearest) {
+                        found.push(Call {
+                            caller,
+                            callee: callable[i],
+                            kind: CallKind::ByName,
+                            site: Location {
+                                file: file.to_string(),
+                                line: written.line,
+                                column: written.column,
+                            },
+                            via: None,
+                        });
+                    }
+                }
+            }
+        }
+        found
     }
 
     fn collect_slot_names(&mut self, units: &[&TuFacts]) {

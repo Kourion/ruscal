@@ -153,6 +153,8 @@ pub enum EdgeStyle {
     Callable,
     /// Template-dependent call resolved by name.
     Dependent,
+    /// A call found only by name in the source text.
+    ByName,
     /// A lambda is defined inside a function.
     Defines,
     /// A virtual method is overridden by another method.
@@ -169,6 +171,7 @@ impl EdgeStyle {
             EdgeStyle::Pointer => "function / member pointer",
             EdgeStyle::Callable => "callable (std::function, closure, dyn Fn, template)",
             EdgeStyle::Dependent => "generic: any implementation",
+            EdgeStyle::ByName => "found by name (code the compiler could not resolve)",
             EdgeStyle::Defines => "defines lambda",
             EdgeStyle::Overrides => "overridden by",
             EdgeStyle::Flow => "function value flows",
