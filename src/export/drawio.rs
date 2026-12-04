@@ -3,9 +3,10 @@
 //! Every node becomes a rounded rectangle with the node's title and
 //! subtitle; every strand of an edge becomes an orthogonal connector
 //! (`edgeStyle=orthogonalEdgeStyle`) attached to fixed points on the two
-//! boxes. draw.io stores a hand-shaped orthogonal connector as one waypoint
-//! per inner segment; the routes are written the same way, so the connectors
-//! keep their shape and stay orthogonal when boxes are moved in draw.io.
+//! boxes. Each route's inner corners are written as the connector's
+//! waypoints: with waypoints, draw.io's orthogonal style draws straight
+//! segments through them (its segment router), so the connector looks as
+//! routed and stays orthogonal when boxes are moved in draw.io.
 //! Tags are child cells of their box (they move with it); the corner panels
 //! are plain boxes behind the others.
 
@@ -74,10 +75,10 @@ pub fn mxfile(scene: &Scene) -> String {
                 edge.to,
                 placement.map_or(0.0, |(along, _)| (along * 10000.0).round() / 10000.0),
             );
-            let hints = segment_hints(&route);
-            if !hints.is_empty() {
+            let corners = &route[1..route.len() - 1];
+            if !corners.is_empty() {
                 cells.push_str(r#"<Array as="points">"#);
-                for [x, y] in hints {
+                for &[x, y] in corners {
                     let _ = write!(cells, r#"<mxPoint x="{}" y="{}"/>"#, round(x), round(y));
                 }
                 cells.push_str("</Array>");
@@ -218,27 +219,9 @@ fn anchor(node: &Node, point: [f32; 2]) -> (f32, f32) {
     let left = node.center[0] - w / 2.0;
     let top = node.center[1] - h / 2.0 + HEADER;
     let fraction = |v: f32, start: f32, length: f32| {
-        (((v - start) / length).clamp(0.0, 1.0) * 1000.0).round() / 1000.0
+        (((v - start) / length).clamp(0.0, 1.0) * 100_000.0).round() / 100_000.0
     };
     (fraction(point[0], left, w), fraction(point[1], top, h))
-}
-
-/// One waypoint per inner segment (its midpoint): draw.io's representation
-/// of an orthogonal connector's shape.
-fn segment_hints(route: &[[f32; 2]]) -> Vec<[f32; 2]> {
-    if route.len() < 4 {
-        // Straight, or a single bend: the end anchors already fix the shape;
-        // for one bend the corner itself is the hint.
-        return if route.len() == 3 {
-            vec![route[1]]
-        } else {
-            Vec::new()
-        };
-    }
-    route[1..route.len() - 1]
-        .windows(2)
-        .map(|w| [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0])
-        .collect()
 }
 
 /// Where point `at` lies along `route`, as draw.io's relative edge-label
@@ -302,23 +285,5 @@ mod tests {
             "{offset:?}"
         );
         assert_eq!(label_geometry(&route, [0.0, 0.0]).0, -1.0);
-    }
-
-    #[test]
-    fn hints_sit_on_inner_segments() {
-        let route = [[0.0, 0.0], [0.0, 10.0], [20.0, 10.0], [20.0, 30.0]];
-        assert_eq!(segment_hints(&route), vec![[10.0, 10.0]]);
-        let route = [
-            [0.0, 0.0],
-            [0.0, 10.0],
-            [20.0, 10.0],
-            [20.0, 30.0],
-            [40.0, 30.0],
-            [40.0, 50.0],
-        ];
-        assert_eq!(
-            segment_hints(&route),
-            vec![[10.0, 10.0], [20.0, 20.0], [30.0, 30.0]]
-        );
     }
 }
