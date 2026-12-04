@@ -1,29 +1,35 @@
 #include "rules/rule_engine.hpp"
 
+#include "logging/logging.hpp"
 #include "util/text.hpp"
 
-namespace rules {
+namespace krn::rules {
 namespace {
 
 // Runs during static initialization, before main().
 const std::size_t kBuiltinConditions = builtin_condition_count();
 
 bool applies_to(const Rule& rule, const Reading& reading) {
+    logging::debug("does the rule for {} apply to {}?", rule.sensor, reading.sensor);
     return rule.sensor == "*" || util::iequals(rule.sensor, reading.sensor);
 }
 
 }  // namespace
-}  // namespace rules
+}  // namespace krn::rules
 
-rules::RuleEngine::RuleEngine(Resolver resolver, void* user) : resolve_(resolver), user_(user) {}
+krn::rules::RuleEngine::RuleEngine(Resolver resolver, void* user) : resolve_(resolver), user_(user) {
+    logging::info("new rule engine");
+}
 
-void rules::RuleEngine::add_rule(Rule rule) {
+void krn::rules::RuleEngine::add_rule(Rule rule) {
+    logging::info("add a rule for {}", rule.sensor);
     if (kBuiltinConditions > 0) {
         rules_.push_back(std::move(rule));
     }
 }
 
-int rules::RuleEngine::evaluate(const Reading& reading) {
+int krn::rules::RuleEngine::evaluate(const Reading& reading) {
+    logging::info("evaluate {} = {}", reading.sensor, reading.value);
     int fired = 0;
     for (const Rule& rule : rules_) {
         if (applies_to(rule, reading) && fire(rule, reading)) {
@@ -33,12 +39,14 @@ int rules::RuleEngine::evaluate(const Reading& reading) {
     return fired;
 }
 
-bool rules::RuleEngine::fire(const Rule& rule, const Reading& reading) {
+bool krn::rules::RuleEngine::fire(const Rule& rule, const Reading& reading) {
+    logging::debug("fire the rule for {}", rule.device);
     if (rule.when == nullptr || !rule.when(reading)) {  // indirect: Condition pointer
         return false;
     }
     devices::Device* device = resolve_(rule.device, user_);  // indirect: Resolver callback
     if (device == nullptr) {
+        logging::error("no device {}", rule.device);
         return false;
     }
     (device->*rule.then)();  // indirect: pointer to (virtual) member function

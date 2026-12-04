@@ -1,11 +1,14 @@
 #include "devices/device.hpp"
 
-namespace devices {
+namespace krn::devices {
 
-Device::Device(std::string name) : name_(std::move(name)) {}
-
-void Device::update(double dt) {
-    (void)dt;  // most devices have no time-dependent state
+Device::Device(std::string name) : name_(std::move(name)) {
+    logging::info("new device {}", name_);
 }
 
-}  // namespace devices
+void Device::update(double dt) {
+    // Most devices have no time-dependent state.
+    logging::info("update {} by {}", name_, dt);
+}
+
+}  // namespace krn::devices

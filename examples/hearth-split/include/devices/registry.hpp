@@ -8,7 +8,7 @@
 
 #include "devices/device.hpp"
 
-namespace devices {
+namespace krn::devices {
 
 using Factory = std::unique_ptr<Device> (*)(std::string_view name);
 
@@ -19,4 +19,4 @@ std::unique_ptr<Device> create(std::string_view kind, std::string_view name);
 
 std::size_t known_kinds();
 
-}  // namespace devices
+}  // namespace krn::devices

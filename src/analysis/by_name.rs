@@ -16,8 +16,10 @@
 //! - an unqualified name matches the functions of that name in the caller's
 //!   own scope (its class or namespace and their parents), and otherwise a
 //!   free function that is the only one of that name in the project;
-//! - a member call matches a method of the caller's own class, and otherwise
-//!   the only method of that name in the project.
+//! - a member call matches a method of the caller's own class, then a method
+//!   of the class whose static function returned the object
+//!   (`Logger::instance().get()`), and otherwise the only method of that
+//!   name in the project.
 //!
 //! Unqualified and member names that the project also calls in a library
 //! (`size`, `push_back`, `get`) are left alone.
@@ -31,6 +33,9 @@ pub struct Written {
     pub path: Vec<String>,
     /// Written after `.` or `->`.
     pub member: bool,
+    /// For a member call on what a call without arguments returns, as in
+    /// `Logger::instance().get(`, the path of that call.
+    pub receiver: Vec<String>,
     /// 1-based line and byte column of the last segment.
     pub line: u32,
     pub column: u32,
@@ -394,14 +399,77 @@ pub fn calls_in(code: &[u8], from: usize, to: usize, holes: &[(usize, usize)]) -
             continue;
         }
         let (line, column) = position(last_at);
+        let receiver = if member {
+            receiver_call(code, start)
+        } else {
+            Vec::new()
+        };
         found.push(Written {
             path,
             member,
+            receiver,
             line,
             column,
         });
     }
     found
+}
+
+/// The path of `a::b()` in `a::b().name(` or `a::b()->name(`, where `at` is
+/// the start of `name`; empty if the object is anything else.
+fn receiver_call(code: &[u8], at: usize) -> Vec<String> {
+    let back = |mut p: usize| {
+        while p > 0 && code[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        p
+    };
+    let mut p = back(at);
+    if p >= 2 && &code[p - 2..p] == b"->" {
+        p -= 2;
+    } else if p >= 1 && code[p - 1] == b'.' {
+        p -= 1;
+    } else {
+        return Vec::new();
+    }
+    p = back(p);
+    if p == 0 || code[p - 1] != b')' {
+        return Vec::new();
+    }
+    p = back(p - 1);
+    if p == 0 || code[p - 1] != b'(' {
+        return Vec::new();
+    }
+    p = back(p - 1);
+    let mut path = Vec::new();
+    loop {
+        let end = p;
+        while p > 0 && is_ident(code[p - 1]) {
+            p -= 1;
+        }
+        if p == end && !path.is_empty() {
+            break; // `::a::b()`
+        }
+        if p == end || code[p].is_ascii_digit() {
+            return Vec::new();
+        }
+        path.push(String::from_utf8_lossy(&code[p..end]).into_owned());
+        let q = back(p);
+        if q >= 2 && &code[q - 2..q] == b"::" {
+            p = back(q - 2);
+        } else {
+            break;
+        }
+    }
+    let q = back(p);
+    if (q >= 1 && code[q - 1] == b'.') || (q >= 2 && &code[q - 2..q] == b"->") {
+        return Vec::new();
+    }
+    path.reverse();
+    while path.len() > 1 && matches!(path[0].as_str(), "crate" | "self" | "super") {
+        path.remove(0);
+    }
+    path
 }
 
 /// The token before `at`: its last byte, and the word if it is one.
@@ -462,6 +530,63 @@ fn skip_angles(code: &[u8], open: usize, to: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// What a file says about the names in it: `namespace log = krn::logging;`
+/// and `using namespace krn::logging;`. Both count for the whole file.
+#[derive(Debug, Default, PartialEq)]
+pub struct FileScopes {
+    /// Alias and the namespace path it stands for.
+    pub aliases: Vec<(String, Vec<String>)>,
+    /// Namespaces whose names a `using namespace` brings in.
+    pub used: Vec<Vec<String>>,
+}
+
+/// The namespace aliases and using-directives in `code` (from [`code_only`]).
+pub fn file_scopes(code: &[u8]) -> FileScopes {
+    let mut scopes = FileScopes::default();
+    let mut i = 0;
+    while let Some(at) = find(code, i, b"namespace") {
+        i = at + b"namespace".len();
+        if (at > 0 && is_ident(code[at - 1])) || code.get(i).is_some_and(|&b| is_ident(b)) {
+            continue;
+        }
+        let Some(end) = code[i..]
+            .iter()
+            .position(|&b| matches!(b, b';' | b'{'))
+            .map(|p| i + p)
+        else {
+            break;
+        };
+        if code[end] != b';' {
+            continue; // a namespace definition
+        }
+        let text = String::from_utf8_lossy(&code[i..end]);
+        let path = |p: &str| -> Vec<String> {
+            p.split("::")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let using = previous_token(code, at).1.as_deref() == Some("using");
+        match text.split_once('=') {
+            None if using => {
+                let used = path(&text);
+                if !used.is_empty() && !scopes.used.contains(&used) {
+                    scopes.used.push(used);
+                }
+            }
+            Some((alias, target)) if !using => {
+                let alias = alias.trim();
+                let target = path(target);
+                if !alias.is_empty() && alias.bytes().all(is_ident) && !target.is_empty() {
+                    scopes.aliases.push((alias.to_string(), target));
+                }
+            }
+            _ => {}
+        }
+    }
+    scopes
 }
 
 /// A project function as the matcher sees it.
@@ -528,12 +653,20 @@ impl Index {
     }
 
     /// Indices of the candidates `written` can mean, from inside the function
-    /// with qualified name `caller`.
-    pub fn resolve(&self, written: &Written, caller: &[String]) -> Vec<usize> {
+    /// with qualified name `caller`, in a file with these aliases and
+    /// using-directives.
+    pub fn resolve(&self, written: &Written, caller: &[String], file: &FileScopes) -> Vec<usize> {
         let mut path = written.path.clone();
         // `Self::helper` in Rust: the caller's own type.
         if path.len() > 1 && path[0] == "Self" && caller.len() >= 2 {
             path[0] = caller[caller.len() - 2].clone();
+        }
+        // `log::info` after `namespace log = krn::logging;`.
+        if path.len() > 1
+            && !written.member
+            && let Some((_, target)) = file.aliases.iter().find(|(alias, _)| *alias == path[0])
+        {
+            path.splice(0..1, target.iter().cloned());
         }
         let Some(name) = path.last() else {
             return Vec::new();
@@ -564,6 +697,32 @@ impl Index {
             if !own.is_empty() {
                 return own;
             }
+            // `Logger::instance().get()`: a method of the class whose static
+            // function gave the object, if it has one of this name.
+            if !written.receiver.is_empty() {
+                let maker = Written {
+                    path: written.receiver.clone(),
+                    member: false,
+                    receiver: Vec::new(),
+                    line: written.line,
+                    column: written.column,
+                };
+                let makers = self.resolve(&maker, caller, file);
+                if let Some(&first) = makers.first() {
+                    let class = scope_of(&self.candidates[first]);
+                    let one_class = makers.iter().all(|&i| {
+                        self.candidates[i].method && scope_of(&self.candidates[i]) == class
+                    });
+                    let theirs: Vec<usize> = methods
+                        .iter()
+                        .copied()
+                        .filter(|&i| scope_of(&self.candidates[i]) == class)
+                        .collect();
+                    if one_class && !theirs.is_empty() {
+                        return theirs;
+                    }
+                }
+            }
             if self.library_names.contains(name) {
                 return Vec::new();
             }
@@ -591,6 +750,18 @@ impl Index {
         }
         if !best.is_empty() {
             return best;
+        }
+        // Then the namespaces a `using namespace` brings in.
+        let used: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let scope = scope_of(&self.candidates[i]);
+                file.used.iter().any(|u| scope.ends_with(u))
+            })
+            .collect();
+        if !used.is_empty() {
+            return used;
         }
         if self.library_names.contains(name) {
             return Vec::new();
@@ -684,6 +855,54 @@ mod tests {
     }
 
     #[test]
+    fn aliases_and_using_directives_name_namespaces() {
+        let src = r#"
+namespace krn {
+namespace log = krn::logging;
+using namespace std::chrono;
+namespace detail { int x; }
+void f() { using namespace krn::logging; info("x"); }
+}
+"#;
+        let scopes = file_scopes(&code_only(src));
+        let path = |p: &str| p.split("::").map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            scopes,
+            FileScopes {
+                aliases: vec![("log".to_string(), path("krn::logging"))],
+                used: vec![path("std::chrono"), path("krn::logging")],
+            }
+        );
+        let candidates = [
+            "krn::logging::info",
+            "krn::logging::error",
+            "krn::net::send",
+        ]
+        .iter()
+        .map(|q| Candidate {
+            segments: segments(q),
+            method: false,
+        })
+        .collect();
+        // `info` is also a library function name (spdlog's), so only a
+        // using-directive lets the unqualified call reach the project's.
+        let index = Index::new(candidates, ["info".to_string()].into_iter().collect());
+        let w = |path: &str| Written {
+            path: path.split("::").map(String::from).collect(),
+            member: false,
+            receiver: Vec::new(),
+            line: 1,
+            column: 1,
+        };
+        let caller = segments("krn::core::run");
+        assert_eq!(index.resolve(&w("log::error"), &caller, &scopes), vec![1]);
+        assert_eq!(index.resolve(&w("info"), &caller, &scopes), vec![0]);
+        let none = FileScopes::default();
+        assert!(index.resolve(&w("log::error"), &caller, &none).is_empty());
+        assert!(index.resolve(&w("info"), &caller, &none).is_empty());
+    }
+
+    #[test]
     fn matching_prefers_the_callers_scope() {
         let candidates = [
             ("software::othermodule::somefunc", false),
@@ -706,43 +925,110 @@ mod tests {
         let w = |path: &str, member: bool| Written {
             path: path.split("::").map(String::from).collect(),
             member,
+            receiver: Vec::new(),
             line: 1,
             column: 1,
         };
         let caller = segments("software::app::Lamp::update");
+        let none = FileScopes::default();
         assert_eq!(
-            index.resolve(&w("software::othermodule::somefunc", false), &caller),
+            index.resolve(&w("software::othermodule::somefunc", false), &caller, &none),
             vec![0]
         );
         assert_eq!(
-            index.resolve(&w("othermodule::somefunc", false), &caller),
+            index.resolve(&w("othermodule::somefunc", false), &caller, &none),
             vec![0]
         );
-        assert_eq!(index.resolve(&w("somefunc", false), &caller), vec![0]);
-        assert_eq!(index.resolve(&w("helper", false), &caller), vec![2]);
-        assert_eq!(index.resolve(&w("turn_on", true), &caller), vec![4]);
         assert_eq!(
-            index.resolve(&w("brightness", true), &segments("x::y")),
+            index.resolve(&w("somefunc", false), &caller, &none),
+            vec![0]
+        );
+        assert_eq!(index.resolve(&w("helper", false), &caller, &none), vec![2]);
+        assert_eq!(index.resolve(&w("turn_on", true), &caller, &none), vec![4]);
+        assert_eq!(
+            index.resolve(&w("brightness", true), &segments("x::y"), &none),
             vec![6]
         );
         assert!(
             index
-                .resolve(&w("turn_on", true), &segments("x::y"))
+                .resolve(&w("turn_on", true), &segments("x::y"), &none)
                 .is_empty()
         );
-        assert!(index.resolve(&w("size", true), &caller).is_empty());
+        assert!(index.resolve(&w("size", true), &caller, &none).is_empty());
         // A Rust crate name in front of the module path.
         assert_eq!(
-            index.resolve(&w("kiln::othermodule::Thing::new", false), &caller),
+            index.resolve(&w("kiln::othermodule::Thing::new", false), &caller, &none),
             vec![7]
         );
-        assert_eq!(index.resolve(&w("Compile::run", false), &caller), vec![8]);
+        assert_eq!(
+            index.resolve(&w("Compile::run", false), &caller, &none),
+            vec![8]
+        );
         assert_eq!(
             index.resolve(
                 &w("Self::run", false),
-                &segments("<Compile as Job>::describe")
+                &segments("<Compile as Job>::describe"),
+                &none
             ),
             vec![8]
         );
+    }
+
+    #[test]
+    fn a_static_function_names_the_class_of_its_result() {
+        let src = "{ Logger::instance().get().info(x); auto& r = ::Registry::instance ( ) -> find(k);\n make().get(); a.b().get(); f(1).get(); }";
+        let code = code_only(src);
+        let members: Vec<(String, String)> = calls_in(&code, 0, code.len(), &[])
+            .into_iter()
+            .filter(|w| w.member)
+            .map(|w| (w.path.join("::"), w.receiver.join("::")))
+            .collect();
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            members,
+            vec![
+                pair("get", "Logger::instance"),
+                pair("info", ""),
+                pair("find", "Registry::instance"),
+                pair("get", "make"),
+                pair("b", ""),
+                pair("get", ""),
+                pair("get", ""),
+            ]
+        );
+
+        let candidates = [
+            ("krn::logging::Logger::instance", true),
+            ("krn::logging::Logger::get", true),
+            ("krn::pool::Pool::get", true),
+            ("krn::make", false),
+        ]
+        .iter()
+        .map(|(q, m)| Candidate {
+            segments: segments(q),
+            method: *m,
+        })
+        .collect();
+        // `get` is also called in a library (`unique_ptr::get`).
+        let index = Index::new(candidates, ["get".to_string()].into_iter().collect());
+        let get = |receiver: &str| Written {
+            path: vec!["get".to_string()],
+            member: true,
+            receiver: if receiver.is_empty() {
+                Vec::new()
+            } else {
+                segments(receiver)
+            },
+            line: 1,
+            column: 1,
+        };
+        let caller = segments("krn::logging::info");
+        let none = FileScopes::default();
+        assert_eq!(
+            index.resolve(&get("Logger::instance"), &caller, &none),
+            vec![1]
+        );
+        assert!(index.resolve(&get(""), &caller, &none).is_empty());
+        assert!(index.resolve(&get("make"), &caller, &none).is_empty());
     }
 }

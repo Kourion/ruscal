@@ -574,6 +574,7 @@ impl<'a> Walker<'a> {
             is_virtual: matches!(container, Some(AssocItemContainer::Trait(_))),
             enclosing: None,
             body: function.body().and_then(|b| self.span(b.syntax())),
+            recovered: false,
         });
     }
 
@@ -1107,6 +1108,7 @@ impl<'a> Walker<'a> {
             is_virtual: false,
             enclosing: Some(owner),
             body: closure.body().and_then(|b| self.span(b.syntax())),
+            recovered: false,
         });
         self.owners.push(Owner {
             key: key.clone(),

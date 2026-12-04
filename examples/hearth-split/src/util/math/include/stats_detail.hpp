@@ -3,8 +3,8 @@
 
 #include <span>
 
-namespace util::math {
+namespace krn::util::math {
 
 double sum(std::span<const double> values);
 
-}  // namespace util::math
+}  // namespace krn::util::math

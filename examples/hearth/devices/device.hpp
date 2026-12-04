@@ -4,7 +4,9 @@
 
 #include <string>
 
-namespace devices {
+#include "logging/logging.hpp"
+
+namespace krn::devices {
 
 class Device {
 public:
@@ -16,11 +18,20 @@ public:
     virtual void update(double dt);
     virtual std::string describe() const = 0;
 
-    const std::string& name() const { return name_; }
-    bool is_on() const { return on_; }
+    const std::string& name() const {
+        logging::info("the name of {}", name_);
+        return name_;
+    }
+    bool is_on() const {
+        logging::info("{} is {}", name_, on_ ? "on" : "off");
+        return on_;
+    }
 
 protected:
-    void set_on(bool on) { on_ = on; }
+    void set_on(bool on) {
+        logging::debug("switch {} {}", name_, on ? "on" : "off");
+        on_ = on;
+    }
 
 private:
     std::string name_;
@@ -30,4 +41,4 @@ private:
 // Pointer to a parameterless device operation, e.g. &Device::turn_on.
 using DeviceAction = void (Device::*)();
 
-}  // namespace devices
+}  // namespace krn::devices

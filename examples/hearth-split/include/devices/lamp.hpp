@@ -2,7 +2,7 @@
 
 #include "devices/device.hpp"
 
-namespace devices {
+namespace krn::devices {
 
 class Lamp : public Device {
 public:
@@ -18,4 +18,4 @@ private:
     int brightness_ = 100;
 };
 
-}  // namespace devices
+}  // namespace krn::devices

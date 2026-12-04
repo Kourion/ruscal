@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace core {
+namespace krn::core {
 
 struct Event {
     std::string topic;
@@ -30,4 +30,4 @@ private:
     std::size_t published_ = 0;
 };
 
-}  // namespace core
+}  // namespace krn::core
