@@ -225,9 +225,11 @@ A test over 3,000 random graphs checks that routing adds no crossing.
 ## draw.io export
 
 The SVG keeps the diagram in the `content` attribute of its root element. The
-PNG keeps it in a `tEXt` chunk named `mxfile`. Connectors are written with one
-waypoint per inner segment, the form draw.io uses for orthogonal connectors,
-so they stay orthogonal when boxes move. Tags are child shapes of their box.
+PNG keeps it in a `tEXt` chunk named `mxfile`. Connectors use draw.io's orthogonal
+style with the route's inner corners as waypoints: draw.io then draws them
+exactly as routed (checked against draw.io's own renderer) and keeps them
+orthogonal when boxes move. Midpoint-of-segment waypoints do not work: draw.io
+reads each waypoint as a corner and adds its own bends. Tags are child shapes of their box.
 
 ## Sample projects
 
