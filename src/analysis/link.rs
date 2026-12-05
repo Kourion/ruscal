@@ -28,19 +28,22 @@ use std::path::Path;
 
 use super::by_name;
 use super::facts::{
-    Access, CallFact, Callee, FnFact, FnKind, IndirectKind, Loc, SlotKindFact, Span, TuFacts, Val,
+    Access, BuildLibrary, CallFact, Callee, FnFact, FnKind, IndirectKind, LibraryIncludeFact, Loc,
+    SlotKindFact, Span, TuFacts, Val,
 };
 use super::points_to::{Dispatch, Node, Operand, Problem, Solution, Value};
 use crate::model::{
     Call, CallKind, Diagnostic, Flow, FlowSource, Function, FunctionId, FunctionKind, IndirectSite,
-    LibraryCall, Location, Module, Program, Slot, SlotKind, Stats, Visibility,
+    Library, LibraryCall, LibraryInclude, Location, Module, ModuleId, Program, Slot, SlotKind,
+    Stats, Visibility,
 };
 
 /// Everything known after merging, plus the points-to problem to solve.
 pub struct Linked {
     pub problem: Problem,
-    libraries: Vec<String>,
+    libraries: Vec<Library>,
     library_calls: Vec<LibraryCall>,
+    library_includes: Vec<LibraryInclude>,
     modules: Vec<Module>,
     functions: Vec<Function>,
     calls: Vec<Call>,
@@ -64,7 +67,9 @@ struct PendingSite {
     text: String,
 }
 
-pub fn prepare(root: &Path, units: &[&TuFacts]) -> Linked {
+/// `build` are the libraries the build files name: the linked ones are
+/// listed even when nothing calls or includes them.
+pub fn prepare(root: &Path, units: &[&TuFacts], build: &[BuildLibrary]) -> Linked {
     let mut builder = Builder::default();
     builder.module_map = ModuleMap::new(
         units.iter().flat_map(|u| u.files.iter()),
@@ -100,8 +105,11 @@ pub fn prepare(root: &Path, units: &[&TuFacts]) -> Linked {
         }
     }
     builder.finish_problem();
-    let (libraries, library_calls, promoted) = library_calls(units, &builder.function_ids);
+    let (library_calls, promoted) = library_calls(units, &builder.function_ids);
     builder.calls.extend(promoted);
+    let library_includes = library_includes(units, &builder.module_map, &builder.modules);
+    let (libraries, library_calls, library_includes) =
+        libraries(build, library_calls, library_includes, &builder.modules);
     let by_name = builder.calls_by_name(root, units);
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut seen = HashSet::new();
@@ -126,6 +134,7 @@ pub fn prepare(root: &Path, units: &[&TuFacts]) -> Linked {
         problem: builder.problem,
         libraries,
         library_calls,
+        library_includes,
         modules: builder.modules,
         functions: builder.functions,
         calls: builder.calls,
@@ -146,6 +155,7 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
         problem: _,
         libraries,
         library_calls,
+        library_includes,
         modules,
         functions,
         mut calls,
@@ -263,20 +273,24 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
         indirect_sites,
         libraries,
         library_calls,
+        library_includes,
         diagnostics,
         stats,
     }
 }
 
-/// The libraries called, sorted, and one call per (caller, library, function).
-/// Also the calls to project functions that a system header made look like
-/// library calls, as direct calls.
-fn library_calls(
-    units: &[&TuFacts],
+/// A library call before the libraries are numbered.
+type NamedCall<'u> = (FunctionId, &'u str, &'u str, &'u Loc);
+
+/// One call per (caller, library, function). Also the calls to project
+/// functions that a system header made look like library calls, as direct
+/// calls.
+fn library_calls<'u>(
+    units: &[&'u TuFacts],
     ids: &HashMap<String, FunctionId>,
-) -> (Vec<String>, Vec<LibraryCall>, Vec<Call>) {
+) -> (Vec<NamedCall<'u>>, Vec<Call>) {
     let mut seen = HashSet::new();
-    let mut found: Vec<(FunctionId, &str, &str, &Loc)> = Vec::new();
+    let mut found: Vec<NamedCall<'u>> = Vec::new();
     let mut promoted = Vec::new();
     for unit in units {
         for call in &unit.library_calls {
@@ -298,27 +312,105 @@ fn library_calls(
             }
         }
     }
-    let libraries: Vec<String> = found
+    (found, promoted)
+}
+
+/// One include per (file, library), with the module of the file. A header
+/// found by any unit counts as found.
+fn library_includes<'u>(
+    units: &[&'u TuFacts],
+    module_map: &ModuleMap,
+    modules: &[Module],
+) -> Vec<(ModuleId, &'u LibraryIncludeFact)> {
+    let mut by_file: BTreeMap<(&str, &str), &LibraryIncludeFact> = BTreeMap::new();
+    for unit in units {
+        for include in &unit.library_includes {
+            let key = (include.site.file.as_str(), include.library.as_str());
+            match by_file.get(&key) {
+                Some(kept) if kept.found || !include.found => {}
+                _ => {
+                    by_file.insert(key, include);
+                }
+            }
+        }
+    }
+    by_file
+        .into_values()
+        .filter_map(|include| {
+            let path = module_map.module_of(&include.site.file);
+            let module = modules.iter().position(|m| m.path == path)?;
+            Some((module, include))
+        })
+        .collect()
+}
+
+/// Every library the project links, includes or calls, sorted by name, and
+/// the calls and includes numbered after them.
+///
+/// A linked name that nothing calls or includes and that names one of the
+/// project's own modules is taken for a project target the build files
+/// define in a way not read here (a function of their own, a loop), and
+/// left out.
+fn libraries(
+    build: &[BuildLibrary],
+    calls: Vec<NamedCall<'_>>,
+    includes: Vec<(ModuleId, &LibraryIncludeFact)>,
+    modules: &[Module],
+) -> (Vec<Library>, Vec<LibraryCall>, Vec<LibraryInclude>) {
+    let mut names: BTreeSet<&str> = calls.iter().map(|(_, library, _, _)| *library).collect();
+    names.extend(includes.iter().map(|(_, include)| include.library.as_str()));
+    let module_names: HashSet<String> = modules
         .iter()
-        .map(|(_, library, _, _)| library.to_string())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .filter_map(|m| m.path.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase)
         .collect();
-    let mut calls: Vec<LibraryCall> = found
+    for library in build.iter().filter(|l| !l.linked_as.is_empty()) {
+        if names.contains(library.name.as_str())
+            || !module_names.contains(&library.name.to_ascii_lowercase())
+        {
+            names.insert(&library.name);
+        }
+    }
+    let libraries: Vec<Library> = names
+        .iter()
+        .map(|name| Library {
+            name: name.to_string(),
+            linked_as: build
+                .iter()
+                .find(|l| l.name == *name)
+                .map(|l| l.linked_as.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    let index = |name: &str| {
+        libraries
+            .binary_search_by(|l| l.name.as_str().cmp(name))
+            .unwrap_or(0)
+    };
+    let mut library_calls: Vec<LibraryCall> = calls
         .into_iter()
         .map(|(caller, library, function, site)| LibraryCall {
             caller,
-            library: libraries
-                .binary_search_by(|l| l.as_str().cmp(library))
-                .unwrap_or(0),
+            library: index(library),
             function: function.to_string(),
             site: location(site),
         })
         .collect();
-    calls.sort_by(|a, b| {
+    library_calls.sort_by(|a, b| {
         (a.caller, a.library, &a.function).cmp(&(b.caller, b.library, &b.function))
     });
-    (libraries, calls, promoted)
+    let library_includes = includes
+        .into_iter()
+        .map(|(module, include)| LibraryInclude {
+            library: index(&include.library),
+            module,
+            site: location(&include.site),
+            header: include.header.clone(),
+            found: include.found,
+        })
+        .collect();
+    (libraries, library_calls, library_includes)
 }
 
 // ----- modules ---------------------------------------------------------------

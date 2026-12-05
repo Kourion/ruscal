@@ -151,7 +151,7 @@ fn panel_shapes(svg: &mut String, panel: &Panel) {
 }
 
 fn tag_shapes(svg: &mut String, tag: &Tag) {
-    let (fill, border, text) = palette::tag(tag.kind);
+    let (fill, border, text) = palette::tag(tag.kind, tag.include_only);
     let [l, t, r, b] = tag.rect;
     let _ = write!(
         svg,
@@ -161,11 +161,21 @@ fn tag_shapes(svg: &mut String, tag: &Tag) {
         fill.hex(),
         border.hex(),
         xml_escape(&tag.tooltip),
-        (l + r) / 2.0,
+        tag.label_center()[0],
         b - 4.5,
         text.hex(),
         xml_escape(&tag.label)
     );
+    if let Some(([x, y], radius)) = tag.mark() {
+        let (circle, letter) = palette::INCLUDE_MARK;
+        let _ = write!(
+            svg,
+            r#"<circle cx="{x:.1}" cy="{y:.1}" r="{radius:.1}" fill="{}"/><text x="{x:.1}" y="{:.1}" font-family="{SANS}" font-size="7.5" font-weight="bold" text-anchor="middle" fill="{}">i</text>"#,
+            circle.hex(),
+            y + 2.6,
+            letter.hex()
+        );
+    }
 }
 
 fn node_shapes(svg: &mut String, node: &Node, tag_row: f32) {

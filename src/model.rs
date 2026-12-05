@@ -49,12 +49,46 @@ pub struct Program {
     pub slots: Vec<Slot>,
     pub flows: Vec<Flow>,
     pub indirect_sites: Vec<IndirectSite>,
-    /// Libraries the project calls into, sorted by name (`std`, `libc`, a
-    /// CMake package, a Rust crate).
-    pub libraries: Vec<String>,
+    /// Libraries the project links, includes or calls into, sorted by name
+    /// (`std`, `libc`, a CMake package, a Rust crate).
+    pub libraries: Vec<Library>,
     pub library_calls: Vec<LibraryCall>,
+    /// Where project files include a library's header: one per file and
+    /// library.
+    pub library_includes: Vec<LibraryInclude>,
     pub diagnostics: Vec<Diagnostic>,
     pub stats: Stats,
+}
+
+/// A library outside the project. Its own code is not analysed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Library {
+    pub name: String,
+    /// How the build files link it (`OpenSSL::SSL`, `OpenSSL::Crypto`).
+    /// Empty when they do not, as for `std` or a Rust crate.
+    pub linked_as: Vec<String>,
+}
+
+impl Library {
+    pub fn is_linked(&self) -> bool {
+        !self.linked_as.is_empty()
+    }
+}
+
+/// A project file includes a library's header.
+#[derive(Debug, Clone)]
+pub struct LibraryInclude {
+    /// Index into [`Program::libraries`].
+    pub library: usize,
+    /// The module of the including file.
+    pub module: ModuleId,
+    /// The `#include` directive.
+    pub site: Location,
+    /// The header as written: `openssl/ssl.h`.
+    pub header: String,
+    /// Whether the compiler found the header. When it did not, calls into
+    /// the library are unknown.
+    pub found: bool,
 }
 
 /// A call from a project function into a library. The library's own

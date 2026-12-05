@@ -363,7 +363,7 @@ impl Canvas {
             let [l, t, r, b] = tag.rect;
             let pill =
                 Rect::from_min_max(self.to_screen(rect, [l, t]), self.to_screen(rect, [r, b]));
-            let (fill, border, text) = theme::tag(tag.kind);
+            let (fill, border, text) = theme::tag(tag.kind, tag.include_only);
             let fade = |c: Color32| if dimmed { c.gamma_multiply(0.35) } else { c };
             let corner = CornerRadius::same((3.0 * self.zoom).clamp(0.0, 255.0) as u8);
             painter.rect_filled(pill, corner, fade(fill));
@@ -374,12 +374,24 @@ impl Canvas {
                 StrokeKind::Inside,
             );
             painter.text(
-                pill.center(),
+                self.to_screen(rect, tag.label_center()),
                 Align2::CENTER_CENTER,
                 &tag.label,
                 FontId::monospace(9.0 * self.zoom),
                 fade(text),
             );
+            if let Some((center, radius)) = tag.mark() {
+                let (circle, letter) = theme::include_mark();
+                let center = self.to_screen(rect, center);
+                painter.circle_filled(center, radius * self.zoom, fade(circle));
+                painter.text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    "i",
+                    FontId::proportional(7.5 * self.zoom),
+                    fade(letter),
+                );
+            }
         }
     }
 

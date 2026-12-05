@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::facts::{TuSpec, is_header};
+use super::cmake;
+use super::facts::{BuildLibrary, TuSpec, is_header};
 
 /// C++ source extensions, matched without regard to case. Only `.C` is
 /// matched exactly, since `.c` is a C file.
@@ -32,8 +33,8 @@ pub struct Project {
     /// Why the compilation database was not used, if it was found but
     /// listed no file under the root.
     pub database_ignored: Option<String>,
-    /// Package names from `find_package(…)` in the project's CMake files.
-    pub packages: Vec<String>,
+    /// Libraries the project's CMake files link or find, linked ones first.
+    pub libraries: Vec<BuildLibrary>,
 }
 
 pub fn is_source(path: &Path) -> bool {
@@ -45,9 +46,14 @@ pub fn is_relevant(path: &Path) -> bool {
     is_source(path)
         || is_header(path)
         || has_extension(path, &["rs"])
-        || path
-            .file_name()
-            .is_some_and(|n| n == "compile_commands.json" || n == "Cargo.toml")
+        || path.file_name().is_some_and(|n| {
+            n == "compile_commands.json" || n == "Cargo.toml" || is_cmake_file(&n.to_string_lossy())
+        })
+}
+
+/// `CMakeLists.txt` or a `*.cmake` file.
+fn is_cmake_file(name: &str) -> bool {
+    name == "CMakeLists.txt" || name.ends_with(".cmake")
 }
 
 /// Whether a directory (by name) is skipped when scanning for sources.
@@ -93,54 +99,35 @@ pub fn discover(
     };
     let database = database.filter(|_| database_ignored.is_none());
     let cargo_manifest = Some(root.join("Cargo.toml")).filter(|p| p.is_file());
-    let packages = cmake_packages(&root, exclude);
+    let libraries = cmake_libraries(&root, exclude);
     Ok(Project {
         root,
         units,
         database,
         cargo_manifest,
         database_ignored,
-        packages,
+        libraries,
     })
 }
 
-/// Names given to `find_package(…)` in `CMakeLists.txt` and `*.cmake` files.
-fn cmake_packages(root: &Path, exclude: &[String]) -> Vec<String> {
-    let mut names = std::collections::BTreeSet::new();
+/// What the `CMakeLists.txt` and `*.cmake` files under the root link and
+/// find, read with the root's `CMakeLists.txt` first.
+fn cmake_libraries(root: &Path, exclude: &[String]) -> Vec<BuildLibrary> {
+    let mut files: Vec<(String, String)> = Vec::new();
     walk_files(root, exclude, &mut |path| {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default();
-        if name == "CMakeLists.txt" || name.ends_with(".cmake") {
+        if is_cmake_file(&name)
+            && let Ok(relative) = path.strip_prefix(root)
+        {
             let text = std::fs::read_to_string(path).unwrap_or_default();
-            names.extend(find_package_names(&text));
+            files.push((relative.to_string_lossy().replace('\\', "/"), text));
         }
     });
-    names.into_iter().collect()
-}
-
-fn find_package_names(cmake: &str) -> Vec<String> {
-    let lower = cmake.to_ascii_lowercase();
-    let mut names = Vec::new();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find("find_package") {
-        let start = from + at + "find_package".len();
-        from = start;
-        let rest = cmake[start..].trim_start();
-        let Some(rest) = rest.strip_prefix('(') else {
-            continue;
-        };
-        let name: String = rest
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        if !name.is_empty() {
-            names.push(name);
-        }
-    }
-    names
+    files.sort_by(|a, b| (a.0 != "CMakeLists.txt", &a.0).cmp(&(b.0 != "CMakeLists.txt", &b.0)));
+    cmake::libraries(&files)
 }
 
 fn from_directory(root: &Path, extra_args: &[String], exclude: &[String]) -> Vec<TuSpec> {
@@ -585,12 +572,6 @@ mod tests {
     }
 
     #[test]
-    fn find_package_names_are_read() {
-        let cmake = "find_package(Threads REQUIRED)\nFIND_PACKAGE( ZLIB 1.2 )\n# find_package\n";
-        assert_eq!(find_package_names(cmake), vec!["Threads", "ZLIB"]);
-    }
-
-    #[test]
     fn cleans_compile_command() {
         let raw: Vec<String> = [
             "/usr/bin/c++",
@@ -623,6 +604,8 @@ mod tests {
         assert!(is_relevant(Path::new("a/b.cc")) && is_relevant(Path::new("a/b.h")));
         assert!(!is_relevant(Path::new("a/b.txt")));
         assert!(is_relevant(Path::new("build/compile_commands.json")));
+        assert!(is_relevant(Path::new("CMakeLists.txt")));
+        assert!(is_relevant(Path::new("cmake/deps.cmake")));
         assert!(is_skipped_dir(".git", &[]));
         assert!(is_skipped_dir("cmake-build-debug", &[]));
         assert!(!is_skipped_dir("core", &[]));

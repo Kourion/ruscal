@@ -3,6 +3,7 @@
 //! Module group:
 //! - `project`   finds C++ translation units (with their compiler arguments)
 //!   and the Cargo manifest
+//! - `cmake`     reads which libraries the CMake files find and link
 //! - `extract`   parses one C++ translation unit with libclang into raw facts
 //! - `rust`      loads the Cargo workspace with rust-analyzer into raw facts
 //! - `facts`     the raw-fact vocabulary shared by the modules above/below
@@ -20,6 +21,7 @@
 //! long-running analysis thread fed by file-change batches.
 
 mod by_name;
+mod cmake;
 mod extract;
 mod facts;
 mod link;
@@ -38,7 +40,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::model::{AnalysisEvent, Program};
 use crate::{error, info};
 use extract::Extractor;
-use facts::{TuFacts, TuSpec};
+use facts::{BuildLibrary, TuFacts, TuSpec};
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -124,6 +126,9 @@ struct Session {
     cache: BTreeMap<PathBuf, (TuSpec, TuFacts)>,
     /// The loaded Rust workspace (if it loaded) and its latest facts.
     rust: Option<(Option<rust::Workspace>, TuFacts)>,
+    /// The libraries the CMake files named when the cached facts were
+    /// extracted; headers are named after them.
+    libraries: Vec<BuildLibrary>,
     generation: u64,
 }
 
@@ -133,6 +138,7 @@ impl Session {
             settings,
             cache: BTreeMap::new(),
             rust: None,
+            libraries: Vec::new(),
             generation: 0,
         }
     }
@@ -187,19 +193,31 @@ impl Session {
 
         self.cache
             .retain(|file, _| units.iter().any(|u| &u.file == file));
+        // Library names come from the build files: when those name other
+        // libraries, every unit names its headers again.
+        if self.libraries != project.libraries {
+            self.cache.clear();
+            self.libraries = project.libraries.clone();
+        }
+        let known: Vec<String> = project.libraries.iter().map(|l| l.name.clone()).collect();
         let mut parsed = 0;
         let mut headers: Option<Vec<PathBuf>> = None;
         for spec in &units {
             let stale = match (self.cache.get(&spec.file), changed) {
                 (None, _) | (_, None) => true,
                 (Some((old_spec, facts)), Some(_)) => {
-                    old_spec != spec || facts.files.iter().any(|f| changed_files.contains(f))
+                    old_spec != spec
+                        || facts
+                            .files
+                            .iter()
+                            .chain(&facts.included_files)
+                            .any(|f| changed_files.contains(f))
                 }
             };
             if !stale {
                 continue;
             }
-            let mut facts = extractor.extract(&project.root, spec, &project.packages);
+            let mut facts = extractor.extract(&project.root, spec, &known);
             // Headers the compiler did not find, but the project has: parse
             // again with their directories, a few rounds deep, since the
             // headers found may include more.
@@ -231,7 +249,7 @@ impl Session {
                     spec.file.display(),
                     added.join(", ")
                 );
-                facts = extractor.extract(&project.root, &adjusted, &project.packages);
+                facts = extractor.extract(&project.root, &adjusted, &known);
             }
             crate::debug!(
                 "{}: {} functions, {} calls, {} flows in {:.2}s",
@@ -291,7 +309,7 @@ impl Session {
         let mut all_units: Vec<&TuFacts> = self.cache.values().map(|(_, facts)| facts).collect();
         all_units.extend(self.rust.as_ref().map(|(_, facts)| facts));
         let units = all_units;
-        let linked = link::prepare(&project.root, &units);
+        let linked = link::prepare(&project.root, &units, &project.libraries);
         let solution = points_to::solve(&linked.problem);
         let program = link::assemble(linked, &solution, &project.root, self.generation);
         info!(
@@ -728,7 +746,7 @@ public:
         }
         // A call into spdlog that waits for the template's arguments still
         // names its library.
-        let spdlog = found.libraries.iter().position(|l| l == "spdlog");
+        let spdlog = found.libraries.iter().position(|l| l.name == "spdlog");
         assert!(
             found.library_calls.iter().any(|c| Some(c.library) == spdlog
                 && found.functions[c.caller].qualified == "krn::logging::info"),

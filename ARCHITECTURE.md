@@ -42,7 +42,8 @@ A module group has parts that make sense alone. Its `mod.rs` puts them in
 sequence.
 
 - `analysis/`: `project` finds the C++ files with their compiler flags and the
-  Cargo manifest. `extract` turns C++ into facts and is the only user of
+  Cargo manifest. `cmake` reads which libraries the CMake files find and
+  link. `extract` turns C++ into facts and is the only user of
   libclang. `rust` turns Rust into facts and is the only user of
   rust-analyzer. `link` merges the facts and calls `points_to`, a solver over
   integers that knows neither language. `facts` is the vocabulary between
@@ -216,17 +217,60 @@ Each call into code outside the project records only the library name.
 
 - C++ uses the header of the callee. The standard library is `std`, C and
   POSIX headers are `libc`, and other headers take their include directory's
-  name. A matching `find_package` name from the project's CMake files wins, so
-  `pthread.h` becomes `Threads`. A value that the compiler converts to a
+  name. A name the project's CMake files give a library wins, so `pthread.h`
+  becomes `Threads`, `openssl/ssl.h` becomes `OpenSSL` and `sqlite3.h`
+  becomes `SQLite3`. A value that the compiler converts to a
   library type on its way into a parameter, such as a string literal into
   spdlog's format string, is no call of the caller's. A call in a template
   that waits for its arguments' types still names its library.
 - Rust uses the crate, named after the direct dependency it comes through. The
   standard library crates are all `std`.
 
+`cmake` reads the names from every `CMakeLists.txt` and `*.cmake` file
+outside build directories, without running CMake: the packages of
+`find_package` and `pkg_check_modules`, and the libraries of
+`target_link_libraries` and `link_libraries`.
+
+- Targets the project defines with `add_library` or `add_executable`, and
+  their aliases, are not libraries. Neither is a linked name that nothing
+  calls or includes and that is also the name of a project module: the build
+  files probably define it in a way ruscal does not read, such as a function
+  of their own.
+- `set`, `list(APPEND)`, `${PROJECT_NAME}`, `${CMAKE_DL_LIBS}` and
+  `${CMAKE_THREAD_LIBS_INIT}` are expanded, and an unknown `${Foo_LIBRARIES}`
+  stands for `Foo`. A generator expression counts as its value, so
+  `$<$<CONFIG:Debug>:foo>` links `foo`. `if` conditions are not evaluated:
+  every branch counts.
+- A namespaced target is named after its namespace, so `OpenSSL::SSL` and
+  `OpenSSL::Crypto` are one library `OpenSSL`. A `find_package` name that
+  matches either part sets the spelling: `SQLite::SQLite3` after
+  `find_package(SQLite3)` is `SQLite3`. `PkgConfig::GTK3` is `GTK3`.
+- A header matches one of these names when it is spelled the same, ignoring
+  case and a `lib` prefix, or through a short list of aliases, such as
+  `bzlib` for `BZip2`; failing that, when one adds a version or a `_` or `-`
+  suffix to the other (`sqlite3` and `SQLite`, `nlohmann` and
+  `nlohmann_json`), or when a directory further up the header's path matches
+  (`qt6/QtCore/qstring.h` is `Qt6`).
+
+Every parse keeps libclang's detailed preprocessing record, which holds the
+`#include` directives. `extract` follows them from the source file through
+the project's own headers and records each project file's includes of
+library headers, one per file and library. A header that clang did not find
+counts only when its path names a library the CMake files name, such as
+`spdlog/spdlog.h` for a linked `spdlog`, because a generated project header
+would look the same. The model keeps the module of each include and whether
+its header was found.
+
 The graph thread treats utility modules and libraries alike. It removes their
 arrows, adds a tag to each caller, and lists them in panels to the right of
-the graph.
+the graph. In the overview, a module that includes a library but calls
+nothing in it gets an include-only tag, drawn fainter with an "i" in its top
+right corner, and the panel lists every linked library, used or not. Each
+library box counts the modules that call it and those that only include it.
+A module view lists in its panel the libraries that the module's files
+include. A change to a CMake file analyses again, and when the library names
+change every translation unit is parsed again, because headers are named
+after them.
 
 ## Layout
 

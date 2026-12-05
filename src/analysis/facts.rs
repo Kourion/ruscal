@@ -33,6 +33,19 @@ pub fn is_header(path: &Path) -> bool {
         .is_some_and(|e| HEADER_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// A library the build files name: a package they find, or a library they
+/// link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildLibrary {
+    /// The name ruscal shows and names headers after: `spdlog`, `OpenSSL`,
+    /// `dl`. A `find_package` name when one matches.
+    pub name: String,
+    /// What the build links under this name, as written there after
+    /// expanding variables (`OpenSSL::SSL`, `OpenSSL::Crypto`). Empty for a
+    /// package the build finds but never links.
+    pub linked_as: Vec<String>,
+}
+
 /// One translation unit to parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuSpec {
@@ -74,6 +87,13 @@ pub struct TuFacts {
     /// Calls from project functions into libraries (one per caller, library
     /// and library function).
     pub library_calls: Vec<LibraryCallFact>,
+    /// `#include` directives in project files that name a library's header
+    /// (one per file and library).
+    pub library_includes: Vec<LibraryIncludeFact>,
+    /// Project files this TU reached through `#include`, including those
+    /// without declarations of their own. A change in any of them requires
+    /// re-extracting this TU too.
+    pub included_files: Vec<String>,
     /// Parameter slots (`P|fn|i`) the function puts values into, through a
     /// reference or a shared container (`v.push(f)`, `cell.set(f)`): what
     /// goes in flows back out to the callers' arguments.
@@ -202,6 +222,19 @@ pub struct LibraryCallFact {
     /// header (`-isystem`) makes a project function look like a library
     /// one; the link step turns such calls back into project calls.
     pub key: Option<String>,
+}
+
+/// A project file includes a library's header.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LibraryIncludeFact {
+    /// Where the `#include` is.
+    pub site: Loc,
+    pub library: String,
+    /// The header as written in the directive: `openssl/ssl.h`.
+    pub header: String,
+    /// Whether the compiler found the header. Calls into a library whose
+    /// headers it did not find stay unknown.
+    pub found: bool,
 }
 
 #[derive(Debug, Clone)]

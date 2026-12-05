@@ -75,9 +75,15 @@ pub fn role_label(role: NodeRole) -> &'static str {
 }
 
 /// (fill, border, text) of a tag.
-pub fn tag(kind: TagKind) -> (Color32, Color32, Color32) {
-    let (fill, border, text) = palette::tag(kind);
+pub fn tag(kind: TagKind, include_only: bool) -> (Color32, Color32, Color32) {
+    let (fill, border, text) = palette::tag(kind, include_only);
     (color(fill), color(border), color(text))
+}
+
+/// (circle, letter) of the "i" on an include-only tag.
+pub fn include_mark() -> (Color32, Color32) {
+    let (circle, letter) = palette::INCLUDE_MARK;
+    (color(circle), color(letter))
 }
 
 /// (fill, border, title) of a corner panel.

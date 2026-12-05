@@ -145,13 +145,18 @@ pub fn node(role: NodeRole) -> NodeLook {
     }
 }
 
-/// How a tag is drawn: (fill, border, text).
-pub fn tag(kind: TagKind) -> (Rgb, Rgb, Rgb) {
-    match kind {
-        TagKind::Utility => (Rgb(0x3a, 0x30, 0x1c), AMBER_DIM, AMBER),
-        TagKind::Library => (Rgb(0x2a, 0x2a, 0x30), Rgb(0x50, 0x50, 0x58), TEXT_DIM),
+/// How a tag is drawn: (fill, border, text). A library tag that stands only
+/// for `#include`s is fainter.
+pub fn tag(kind: TagKind, include_only: bool) -> (Rgb, Rgb, Rgb) {
+    match (kind, include_only) {
+        (TagKind::Utility, _) => (Rgb(0x3a, 0x30, 0x1c), AMBER_DIM, AMBER),
+        (TagKind::Library, false) => (Rgb(0x2a, 0x2a, 0x30), Rgb(0x50, 0x50, 0x58), TEXT_DIM),
+        (TagKind::Library, true) => (Rgb(0x23, 0x23, 0x27), Rgb(0x46, 0x46, 0x4e), TEXT_FAINT),
     }
 }
+
+/// The "i" on an include-only tag: (circle, letter).
+pub const INCLUDE_MARK: (Rgb, Rgb) = (TEXT_DIM, CANVAS);
 
 /// The frame of a panel in the corner: (fill, border, title).
 pub const PANEL_FRAME: (Rgb, Rgb, Rgb) = (Rgb(0x1e, 0x1e, 0x21), LINE, TEXT_FAINT);
@@ -217,6 +222,6 @@ pub fn role_label(role: NodeRole) -> &'static str {
         NodeRole::Slot => "variable / field / parameter",
         NodeRole::CallSite => "indirect call site",
         NodeRole::Utility => "utility module: callers carry its tag",
-        NodeRole::Library => "library: callers carry its tag",
+        NodeRole::Library => "library: users carry its tag",
     }
 }

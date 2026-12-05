@@ -68,6 +68,15 @@ arrows. Select it and press Treat as utility, or start with
 with its name. External libraries, such as CMake packages and Rust crates,
 appear the same way. The View menu sets which library tags to show.
 
+The Libraries panel of the start view lists every library that
+`target_link_libraries` links, even one the code never uses, and every
+library whose headers a module includes. A module that includes a library
+but calls nothing in it carries a faint tag with a small "i" in its corner.
+Each library box says how many modules call it and how many only include it,
+or that it is linked and not used. Libraries that are called come first, then
+those only included, then those only linked. A module's own view lists the
+libraries its files include.
+
 ![The C++ sample with util as a utility module](docs/utility.png)
 
 ### Export
