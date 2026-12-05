@@ -476,17 +476,23 @@ impl<'f> Walker<'f> {
     // ----- locations -------------------------------------------------------
 
     /// Path relative to the root, or `None` for files outside the project.
+    /// What a package manager put inside the root (`vcpkg_installed/`) is
+    /// outside it.
     fn relative(&mut self, path: &Path) -> Option<String> {
         if let Some(cached) = self.path_cache.get(path) {
             return cached.clone();
         }
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let relative = canonical.strip_prefix(&self.root).ok().map(|r| {
-            r.components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/")
-        });
+        let relative = canonical
+            .strip_prefix(&self.root)
+            .ok()
+            .map(|r| {
+                r.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .filter(|r| !super::project::in_package_dir(r));
         self.path_cache.insert(path.to_path_buf(), relative.clone());
         relative
     }
@@ -558,6 +564,23 @@ impl<'f> Walker<'f> {
             K::UnexposedDecl => self.unexposed_declaration(e, ctx),
             K::CallExpr => {
                 self.call(e, ctx);
+                // The name of the function called is no reference to it;
+                // the object of a method call is walked.
+                let called = e.get_reference();
+                for child in e.get_children() {
+                    let callee = strip(child);
+                    if called.is_some()
+                        && matches!(callee.get_kind(), K::DeclRefExpr | K::MemberRefExpr)
+                        && callee.get_reference() == called
+                    {
+                        self.walk_children(callee, ctx);
+                    } else {
+                        self.walk(child, ctx);
+                    }
+                }
+            }
+            K::DeclRefExpr | K::MemberRefExpr => {
+                self.library_function_reference(e, ctx);
                 self.walk_children(e, ctx);
             }
             K::UnexposedExpr => {
@@ -754,11 +777,18 @@ impl<'f> Walker<'f> {
         if file != end_file {
             return None; // a body put together by macros
         }
+        let (mut line, mut column) = (begin.line, begin.column);
+        if e.get_kind() == K::Constructor
+            && start.get_kind() != K::MemberRef
+            && let Some(at) = self.initialisers_start(e, &file, (line, column))
+        {
+            (line, column) = at;
+        }
         Some((
             Loc {
                 file: file.clone(),
-                line: begin.line,
-                column: begin.column,
+                line,
+                column,
             },
             Loc {
                 file,
@@ -766,6 +796,36 @@ impl<'f> Walker<'f> {
                 column: end.column,
             },
         ))
+    }
+
+    /// Where a constructor's member initialisers start, read from the
+    /// text when the compiler dropped them all: an initialiser whose type
+    /// or argument comes from a header that was not found
+    /// (`logger_(spdlog::stdout_color_mt("app"))`). `body` is where the
+    /// body starts.
+    fn initialisers_start(
+        &mut self,
+        ctor: Entity<'_>,
+        file: &str,
+        body: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let name = ctor.get_location()?.get_file_location();
+        let source = self.source(file)?;
+        let code = &source.code;
+        let mut i = source.offset(name.line, name.column)?;
+        while code.get(i).is_some_and(|&b| is_word(b)) {
+            i += 1;
+        }
+        i = skip_space(code, i);
+        let close = matching(code, i)?;
+        let body = source.offset(body.0, body.1)?;
+        let between = code.get(close + 1..body)?;
+        let colon = (0..between.len()).find(|&k| {
+            between[k] == b':'
+                && between.get(k + 1) != Some(&b':')
+                && (k == 0 || between[k - 1] != b':')
+        })?;
+        Some(source.position(close + 1 + colon))
     }
 
     fn parameters(&mut self, function: Entity<'_>, key: &str) {
@@ -1330,6 +1390,23 @@ impl<'f> Walker<'f> {
         }
     }
 
+    /// A library function named as a value, not called: put into a table of
+    /// function pointers, passed as a callback, stored in a
+    /// `std::function`. Its library is used all the same.
+    fn library_function_reference(&mut self, e: Entity<'_>, ctx: &Ctx) {
+        let Some(target) = e.get_reference() else {
+            return;
+        };
+        // A project function in a header included as a system header is no
+        // library's.
+        if !is_function_kind(target.get_kind()) || self.loc_of(&target).is_some() {
+            return;
+        }
+        let Some(site) = self.loc_of(&e) else { return };
+        let caller = self.caller(ctx, &site);
+        self.note_library_call(&caller, target, &site);
+    }
+
     /// The library a header outside the project belongs to.
     fn library_of(&mut self, header: PathBuf) -> String {
         if let Some(name) = self.library_names.get(&header) {
@@ -1407,7 +1484,9 @@ impl<'f> Walker<'f> {
         };
         let library = self.library_of(header);
         let name = target.get_name().unwrap_or_default();
-        let scopes: Vec<String> = scope_names(target)
+        let all_scopes = scope_names(target);
+        let scope = all_scopes.first().cloned();
+        let scopes: Vec<String> = all_scopes
             .into_iter()
             .filter(|s| !s.starts_with("__") && s != "std")
             .collect();
@@ -1424,6 +1503,7 @@ impl<'f> Walker<'f> {
             library,
             function,
             site: site.clone(),
+            scope,
             key: function_key(target),
         };
         if in_project_file
@@ -2509,7 +2589,16 @@ pub fn library_name(header: &Path, include_dirs: &[PathBuf], known: &[String]) -
                 .map(|c| c.as_os_str().to_string_lossy().to_string())
                 .collect::<Vec<_>>()
         })
-        .unwrap_or_else(|| parts.iter().rev().take(1).cloned().collect());
+        .unwrap_or_else(|| {
+            // Not below a known include directory: below the last `include`
+            // in its path, else the file alone.
+            let from = parts
+                .iter()
+                .rposition(|p| p == "include")
+                .filter(|&i| i + 1 < parts.len())
+                .map_or(parts.len().saturating_sub(1), |i| i + 1);
+            parts[from..].to_vec()
+        });
     // The multiarch directory (`x86_64-linux-gnu/…`) holds C library parts.
     let below: Vec<String> = match below.first() {
         Some(first) if first.contains("-linux-") && below.len() > 1 => below[1..].to_vec(),
@@ -2554,6 +2643,33 @@ pub fn missing_library(written: &str, known: &[String]) -> Option<String> {
             .rev()
             .find_map(|dir| known_library(dir, known))
     })
+}
+
+/// Namespaces that differ from the name of their library.
+const NAMESPACE_ALIASES: &[(&str, &str)] = &[
+    ("OpenCV", "cv"),
+    ("GTest", "testing"),
+    ("pugixml", "pugi"),
+    ("jsoncpp", "Json"),
+    ("cppzmq", "zmq"),
+    ("ZeroMQ", "zmq"),
+    ("SFML", "sf"),
+    ("Microsoft.GSL", "gsl"),
+    ("range-v3", "ranges"),
+];
+
+/// Of `libraries`, the one a namespace (or a class in no namespace) is
+/// named after: the same name as its library (`spdlog`, `fmt`), one
+/// differing by a version or suffix (`Eigen` is `Eigen3`, `nlohmann` is
+/// `nlohmann_json`), or a known alias (`cv` is `OpenCV`).
+pub fn namespace_library(namespace: &str, libraries: &[String]) -> Option<String> {
+    let plain_namespace = plain(namespace);
+    NAMESPACE_ALIASES
+        .iter()
+        .filter(|(_, alias)| plain(alias) == plain_namespace)
+        .find_map(|(library, _)| libraries.iter().find(|l| l.as_str() == *library))
+        .cloned()
+        .or_else(|| known_library(namespace, libraries))
 }
 
 /// A file name without its extensions.

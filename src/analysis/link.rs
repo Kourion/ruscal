@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::by_name;
+use super::extract;
 use super::facts::{
     Access, BuildLibrary, CallFact, Callee, FnFact, FnKind, IndirectKind, LibraryIncludeFact, Loc,
     SlotKindFact, Span, TuFacts, Val,
@@ -105,12 +106,21 @@ pub fn prepare(root: &Path, units: &[&TuFacts], build: &[BuildLibrary]) -> Linke
         }
     }
     builder.finish_problem();
-    let (library_calls, promoted) = library_calls(units, &builder.function_ids);
+    let (mut library_calls, promoted) = library_calls(units, &builder.function_ids);
     builder.calls.extend(promoted);
+    let (by_name, library_calls_by_name) = builder.calls_by_name(root, units, build);
+    let seen: HashSet<(FunctionId, String, String)> = library_calls
+        .iter()
+        .map(|(caller, library, function, _)| (*caller, library.clone(), function.clone()))
+        .collect();
+    library_calls.extend(library_calls_by_name.into_iter().filter(
+        |(caller, library, function, _)| {
+            !seen.contains(&(*caller, library.clone(), function.clone()))
+        },
+    ));
     let library_includes = library_includes(units, &builder.module_map, &builder.modules);
     let (libraries, library_calls, library_includes) =
         libraries(build, library_calls, library_includes, &builder.modules);
-    let by_name = builder.calls_by_name(root, units);
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut seen = HashSet::new();
     for unit in units {
@@ -279,18 +289,19 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
     }
 }
 
-/// A library call before the libraries are numbered.
-type NamedCall<'u> = (FunctionId, &'u str, &'u str, &'u Loc);
+/// A library call before the libraries are numbered: caller, library,
+/// library function, site.
+type NamedCall = (FunctionId, String, String, Location);
 
 /// One call per (caller, library, function). Also the calls to project
 /// functions that a system header made look like library calls, as direct
 /// calls.
-fn library_calls<'u>(
-    units: &[&'u TuFacts],
+fn library_calls(
+    units: &[&TuFacts],
     ids: &HashMap<String, FunctionId>,
-) -> (Vec<NamedCall<'u>>, Vec<Call>) {
+) -> (Vec<NamedCall>, Vec<Call>) {
     let mut seen = HashSet::new();
-    let mut found: Vec<NamedCall<'u>> = Vec::new();
+    let mut found: Vec<NamedCall> = Vec::new();
     let mut promoted = Vec::new();
     for unit in units {
         for call in &unit.library_calls {
@@ -308,7 +319,12 @@ fn library_calls<'u>(
                 continue;
             }
             if seen.insert((caller, call.library.as_str(), call.function.as_str())) {
-                found.push((caller, &call.library, &call.function, &call.site));
+                found.push((
+                    caller,
+                    call.library.clone(),
+                    call.function.clone(),
+                    location(&call.site),
+                ));
             }
         }
     }
@@ -353,11 +369,14 @@ fn library_includes<'u>(
 /// left out.
 fn libraries(
     build: &[BuildLibrary],
-    calls: Vec<NamedCall<'_>>,
+    calls: Vec<NamedCall>,
     includes: Vec<(ModuleId, &LibraryIncludeFact)>,
     modules: &[Module],
 ) -> (Vec<Library>, Vec<LibraryCall>, Vec<LibraryInclude>) {
-    let mut names: BTreeSet<&str> = calls.iter().map(|(_, library, _, _)| *library).collect();
+    let mut names: BTreeSet<&str> = calls
+        .iter()
+        .map(|(_, library, _, _)| library.as_str())
+        .collect();
     names.extend(includes.iter().map(|(_, include)| include.library.as_str()));
     let module_names: HashSet<String> = modules
         .iter()
@@ -389,12 +408,12 @@ fn libraries(
             .unwrap_or(0)
     };
     let mut library_calls: Vec<LibraryCall> = calls
-        .into_iter()
+        .iter()
         .map(|(caller, library, function, site)| LibraryCall {
-            caller,
+            caller: *caller,
             library: index(library),
-            function: function.to_string(),
-            site: location(site),
+            function: function.clone(),
+            site: site.clone(),
         })
         .collect();
     library_calls.sort_by(|a, b| {
@@ -411,6 +430,193 @@ fn libraries(
         })
         .collect();
     (libraries, library_calls, library_includes)
+}
+
+/// What tells which library a call belongs to that the compiler did not
+/// resolve because it did not find the library's headers: the namespace it
+/// is written with (`spdlog::info(…)`), or the namespace a `using
+/// namespace` brings in.
+struct LibraryNames {
+    /// Outermost namespace or class of the library functions the compiler
+    /// resolved, and their library: `cv` is `OpenCV`.
+    learned: HashMap<String, String>,
+    /// Every library linked, included or called.
+    all: Vec<String>,
+    /// Per project file: the libraries whose headers a translation unit
+    /// reaching it did not find.
+    missing: HashMap<String, Vec<String>>,
+    /// Per project file: the libraries whose headers the file itself
+    /// includes, not found.
+    missing_here: HashMap<String, Vec<String>>,
+    /// Per project file: the libraries a translation unit reaching it
+    /// found headers of, or resolved calls into. Their calls are the
+    /// compiler's to find.
+    found: HashMap<String, Vec<String>>,
+    /// Namespaces and classes of project functions: never a library's.
+    project_scopes: HashSet<String>,
+    /// Names of the project's variables, parameters and fields: what is
+    /// called by one of them is a function value, not a library function.
+    slot_names: HashSet<String>,
+}
+
+impl LibraryNames {
+    fn new(
+        units: &[&TuFacts],
+        build: &[BuildLibrary],
+        functions: &[Function],
+        slot_names: HashSet<String>,
+    ) -> Self {
+        let mut learned: HashMap<String, String> = HashMap::new();
+        let mut all: BTreeSet<String> = build.iter().map(|l| l.name.clone()).collect();
+        let mut missing: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut missing_here: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut found: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for unit in units {
+            let mut seen = BTreeSet::new();
+            for call in &unit.library_calls {
+                all.insert(call.library.clone());
+                seen.insert(call.library.clone());
+                if let Some(scope) = &call.scope {
+                    learned
+                        .entry(scope.clone())
+                        .or_insert_with(|| call.library.clone());
+                }
+            }
+            let mut not_found = BTreeSet::new();
+            for include in &unit.library_includes {
+                all.insert(include.library.clone());
+                if include.found {
+                    seen.insert(include.library.clone());
+                } else {
+                    not_found.insert(include.library.clone());
+                    missing_here
+                        .entry(include.site.file.clone())
+                        .or_default()
+                        .insert(include.library.clone());
+                }
+            }
+            for file in unit.files.iter().chain(&unit.included_files) {
+                if !not_found.is_empty() {
+                    missing
+                        .entry(file.clone())
+                        .or_default()
+                        .extend(not_found.iter().cloned());
+                }
+                found
+                    .entry(file.clone())
+                    .or_default()
+                    .extend(seen.iter().cloned());
+            }
+        }
+        let listed = |map: HashMap<String, BTreeSet<String>>| -> HashMap<String, Vec<String>> {
+            map.into_iter()
+                .map(|(file, libraries)| (file, libraries.into_iter().collect()))
+                .collect()
+        };
+        let mut project_scopes = HashSet::new();
+        for function in functions {
+            let mut segments = by_name::segments(&function.qualified);
+            segments.pop();
+            project_scopes.extend(segments);
+        }
+        LibraryNames {
+            learned,
+            all: all.into_iter().collect(),
+            missing: listed(missing),
+            missing_here: listed(missing_here),
+            found: listed(found),
+            project_scopes,
+            slot_names,
+        }
+    }
+
+    /// The library a namespace (or a class in no namespace) used in `file`
+    /// belongs to: the one whose calls the compiler resolved under that
+    /// name; else one named like it, of those whose headers were not found
+    /// first; else the only library whose headers `file` includes and the
+    /// compiler did not find.
+    fn namespace(&self, namespace: &str, file: &str) -> Option<String> {
+        if self.project_scopes.contains(namespace) {
+            return None;
+        }
+        if namespace == "std" {
+            return Some("std".to_string());
+        }
+        if let Some(library) = self.learned.get(namespace) {
+            return Some(library.clone());
+        }
+        let missing = self.missing.get(file).map_or(&[][..], Vec::as_slice);
+        extract::namespace_library(namespace, missing)
+            .or_else(|| extract::namespace_library(namespace, &self.all))
+            .or_else(|| match self.missing_here.get(file).map(Vec::as_slice) {
+                Some([only]) => Some(only.clone()),
+                _ => None,
+            })
+    }
+
+    /// The library and library function of a call found by name that no
+    /// project function matches, if it is written with a library's
+    /// namespace, or is a plain name after a `using namespace` of exactly
+    /// one library whose headers were not found. Where the compiler found
+    /// the library, the calls it did not resolve are no calls of it
+    /// (`cv::Size(…)` is the constructor of `cv::Size_`).
+    fn call(
+        &self,
+        written: &by_name::Written,
+        file: &str,
+        scopes: &by_name::FileScopes,
+        index: &by_name::Index,
+    ) -> Option<(String, String)> {
+        if written.member {
+            return None;
+        }
+        let expand = |path: &[String]| -> Vec<String> {
+            match scopes.aliases.iter().find(|(alias, _)| *alias == path[0]) {
+                Some((_, target)) => target.iter().chain(&path[1..]).cloned().collect(),
+                None => path.to_vec(),
+            }
+        };
+        let (name, namespaces) = written.path.split_last()?;
+        let (library, namespaces) = if namespaces.is_empty() {
+            // Not a macro, a type, a project function or a function value.
+            let plain = name.starts_with(|c: char| c.is_ascii_lowercase());
+            if !plain || index.knows(name) || self.slot_names.contains(name) {
+                return None;
+            }
+            let missing = self.missing.get(file)?;
+            let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
+            for used in &scopes.used {
+                let used = expand(used);
+                if let Some(library) = self.namespace(&used[0], file)
+                    && missing.contains(&library)
+                    && !candidates.iter().any(|(l, _)| *l == library)
+                {
+                    candidates.push((library, used));
+                }
+            }
+            let [(library, used)] = <[_; 1]>::try_from(candidates).ok()?;
+            (library, used)
+        } else {
+            let namespaces = expand(namespaces);
+            (self.namespace(&namespaces[0], file)?, namespaces)
+        };
+        let has = |map: &HashMap<String, Vec<String>>| {
+            map.get(file)
+                .is_some_and(|libraries| libraries.contains(&library))
+        };
+        if has(&self.found) && !has(&self.missing) {
+            return None;
+        }
+        let function = match namespaces
+            .iter()
+            .rev()
+            .find(|s| *s != "std" && !s.starts_with("__"))
+        {
+            Some(scope) => format!("{scope}::{name}"),
+            None => name.clone(),
+        };
+        Some((library, function))
+    }
 }
 
 // ----- modules ---------------------------------------------------------------
@@ -727,7 +933,16 @@ impl Builder {
 
     /// Calls written in function bodies that name a project function, for
     /// code the compilers did not resolve; see [`by_name`].
-    fn calls_by_name(&self, root: &Path, units: &[&TuFacts]) -> Vec<Call> {
+    /// Calls the compiler did not resolve, found in the source text: those
+    /// to project functions, and those written with a library's namespace
+    /// (`spdlog::info(…)`, or `imshow(…)` after `using namespace cv;`)
+    /// where the compiler did not find the library's headers.
+    fn calls_by_name(
+        &self,
+        root: &Path,
+        units: &[&TuFacts],
+        build: &[BuildLibrary],
+    ) -> (Vec<Call>, Vec<NamedCall>) {
         let last = |qualified: &str| by_name::segments(qualified).pop().unwrap_or_default();
         // Names already called at a line (calls may start a few lines
         // before their name, as in `object\n.method()`).
@@ -781,11 +996,15 @@ impl Builder {
                     .push((id, start, end));
             }
         }
+        let slot_names = self.node_names.values().map(|(name, ..)| name.clone());
+        let library_names = LibraryNames::new(units, build, &self.functions, slot_names.collect());
         let mut found = Vec::new();
+        let mut found_in_libraries = Vec::new();
         for (file, bodies) in by_file {
             let Ok(text) = std::fs::read_to_string(root.join(file)) else {
                 continue;
             };
+            let cpp = !file.ends_with(".rs");
             let code = by_name::code_only(&text);
             let file_scopes = by_name::file_scopes(&code);
             let line_starts: Vec<usize> = std::iter::once(0)
@@ -830,6 +1049,23 @@ impl Builder {
                     // Of equal matches, the ones nearest in the directory
                     // tree: two programs in one repository may share names.
                     let matches = index.resolve(&written, &scope, &file_scopes);
+                    if matches.is_empty() && cpp {
+                        if let Some((library, function)) =
+                            library_names.call(&written, file, &file_scopes, &index)
+                        {
+                            found_in_libraries.push((
+                                caller,
+                                library,
+                                function,
+                                Location {
+                                    file: file.to_string(),
+                                    line: written.line,
+                                    column: written.column,
+                                },
+                            ));
+                        }
+                        continue;
+                    }
                     let nearness = |i: usize| {
                         let theirs = &self.functions[callable[i]].location.file;
                         file.split('/')
@@ -854,7 +1090,7 @@ impl Builder {
                 }
             }
         }
-        found
+        (found, found_in_libraries)
     }
 
     fn collect_slot_names(&mut self, units: &[&TuFacts]) {

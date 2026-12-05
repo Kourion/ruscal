@@ -6,8 +6,9 @@
 //! found (in the root or in `build/`); otherwise every source file under the
 //! root is parsed with `-std=c++20 -I<root>` plus any extra arguments. In a
 //! split layout the public `include/` directory and the private `include/`
-//! directories next to each source (`src/devices/include`) are added too. A
-//! `Cargo.toml` in the root makes the project (also) a Rust project.
+//! directories next to each source (`src/devices/include`) are added too, and
+//! what vcpkg installed into the project with `-isystem`. A `Cargo.toml` in
+//! the root makes the project (also) a Rust project.
 
 use std::path::{Path, PathBuf};
 
@@ -19,8 +20,14 @@ use super::facts::{BuildLibrary, TuSpec, is_header};
 /// C++ source extensions, matched without regard to case. Only `.C` is
 /// matched exactly, since `.c` is a C file.
 const SOURCE_EXTENSIONS: &[&str] = &["cpp", "cc", "cxx", "c++", "cp", "C"];
-/// Directory names never scanned (in addition to hidden directories).
-const SKIPPED_DIRS: &[&str] = &["build", "out", "target", "node_modules", "CMakeFiles"];
+/// Directory names never scanned (in addition to hidden directories and
+/// [`PACKAGE_DIRS`]).
+const SKIPPED_DIRS: &[&str] = &["build", "out", "target", "CMakeFiles"];
+/// Directories a package manager fills with other projects' code: a vcpkg
+/// checkout (`vcpkg/installed`, `vcpkg/buildtrees`), vcpkg's manifest-mode
+/// install tree, CMake's `FetchContent` sources. What lies below them is a
+/// library, even inside the project root.
+const PACKAGE_DIRS: &[&str] = &["vcpkg", "vcpkg_installed", "_deps", "node_modules"];
 
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -61,7 +68,68 @@ pub fn is_skipped_dir(name: &str, extra: &[String]) -> bool {
     name.starts_with('.')
         || name.starts_with("cmake-build")
         || SKIPPED_DIRS.contains(&name)
+        || PACKAGE_DIRS.contains(&name)
         || extra.iter().any(|e| e == name)
+}
+
+/// Whether a path relative to the root lies in a package manager's
+/// directory ([`PACKAGE_DIRS`]): `vcpkg_installed/x64-linux/include/…`.
+pub fn in_package_dir(relative: &str) -> bool {
+    let mut dirs: Vec<&str> = relative.split(['/', '\\']).collect();
+    dirs.pop();
+    dirs.iter().any(|d| PACKAGE_DIRS.contains(d))
+}
+
+/// The `include` directories of what vcpkg installed for the project: in
+/// manifest mode `vcpkg_installed/<triplet>/include` at the root or in a
+/// build directory (`build/`, `out/build/<preset>/`), in classic mode with
+/// vcpkg checked out into the project `vcpkg/installed/<triplet>/include`.
+/// Linux triplets come first.
+pub fn vcpkg_include_dirs(root: &Path) -> Vec<PathBuf> {
+    const DEPTH: usize = 4;
+    const MAX_DIRS: usize = 4000;
+    let mut installed = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0)]);
+    let mut seen = 0;
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "vcpkg_installed" {
+                installed.push(path);
+            } else if name == "vcpkg" {
+                installed.push(path.join("installed"));
+            } else if depth + 1 < DEPTH
+                && seen < MAX_DIRS
+                && !name.starts_with('.')
+                && !matches!(name.as_str(), "_deps" | "node_modules" | "CMakeFiles")
+            {
+                seen += 1;
+                queue.push_back((path, depth + 1));
+            }
+        }
+    }
+    let mut dirs: Vec<PathBuf> = installed
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten().map(|e| e.path().join("include")))
+        .filter(|include| include.is_dir())
+        .collect();
+    dirs.sort_by_key(|dir| {
+        let triplet = dir
+            .parent()
+            .and_then(|t| t.file_name())
+            .map(|t| t.to_string_lossy().to_string())
+            .unwrap_or_default();
+        (!triplet.contains("linux"), dir.clone())
+    });
+    dirs
 }
 
 /// Builds the list of translation units to analyse.
@@ -147,6 +215,12 @@ fn from_directory(root: &Path, extra_args: &[String], exclude: &[String]) -> Vec
         }
     }
     args.extend(extra_args.iter().cloned());
+    // Libraries vcpkg installed into the project, as its CMake toolchain
+    // would pass them.
+    for dir in vcpkg_include_dirs(root) {
+        args.push("-isystem".to_string());
+        args.push(dir.display().to_string());
+    }
     files
         .into_iter()
         .map(|file| {
@@ -524,6 +598,58 @@ mod tests {
         );
         assert_eq!(found.units.len(), 1);
         assert!(found.units[0].file.ends_with("src/a.cc"));
+    }
+
+    #[test]
+    fn package_manager_directories_are_libraries() {
+        let root = project(
+            "packages",
+            &[
+                ("src/a.cc", "int a() { return 0; }\n"),
+                // vcpkg checked out into the project, with a port's sources.
+                ("vcpkg/.vcpkg-root", ""),
+                (
+                    "vcpkg/buildtrees/zlib/src/zlib.cc",
+                    "int z() { return 0; }\n",
+                ),
+                ("vcpkg/installed/x64-windows/include/zlib.h", ""),
+                // Manifest mode, at the root and in a Visual Studio build.
+                ("vcpkg_installed/x64-linux/include/fmt/core.h", ""),
+                ("vcpkg_installed/vcpkg/status", ""),
+                (
+                    "out/build/x64-debug/vcpkg_installed/x64-windows/include/spdlog/spdlog.h",
+                    "",
+                ),
+                (
+                    "out/build/x64-debug/_deps/json-src/json.cc",
+                    "int j() { return 0; }\n",
+                ),
+            ],
+        );
+        let scanned: Vec<String> = from_directory(&root, &[], &[])
+            .iter()
+            .map(|u| u.file.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(scanned, vec!["src/a.cc"]);
+        let includes: Vec<String> = vcpkg_include_dirs(&root)
+            .iter()
+            .map(|d| d.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            includes,
+            vec![
+                "vcpkg_installed/x64-linux/include",
+                "out/build/x64-debug/vcpkg_installed/x64-windows/include",
+                "vcpkg/installed/x64-windows/include",
+            ]
+        );
+        assert!(in_package_dir(
+            "vcpkg_installed/x64-linux/include/fmt/core.h"
+        ));
+        assert!(in_package_dir("build/_deps/fmt-src/include/fmt/core.h"));
+        assert!(!in_package_dir("src/vcpkg.cpp"));
+        assert!(!in_package_dir("src/deps/a.hpp"));
     }
 
     #[cfg(unix)]

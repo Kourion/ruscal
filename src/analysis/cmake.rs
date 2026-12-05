@@ -244,7 +244,9 @@ fn library_items(item: &str) -> Vec<String> {
 
 /// The name a linked item is shown under: its namespace (`OpenSSL::SSL` is
 /// `OpenSSL`), spelled like a `find_package` name when one matches either
-/// part (`SQLite::SQLite3` is `SQLite3` after `find_package(SQLite3)`).
+/// part (`SQLite::SQLite3` is `SQLite3` after `find_package(SQLite3)`). A
+/// package's component targets without a namespace belong to the package:
+/// `opencv_core` is `OpenCV`, `boost_system` is `Boost`.
 fn display_name(item: &str, packages: &[String]) -> String {
     let mut parts: Vec<&str> = item.split("::").filter(|p| !p.is_empty()).collect();
     while parts.len() > 1 && GENERIC_NAMESPACES.contains(&parts[0]) {
@@ -252,6 +254,18 @@ fn display_name(item: &str, packages: &[String]) -> String {
     }
     for part in &parts {
         if let Some(package) = packages.iter().find(|p| p.eq_ignore_ascii_case(part)) {
+            return package.clone();
+        }
+    }
+    if let [part] = parts.as_slice() {
+        let lower = part.to_ascii_lowercase();
+        let component_of = |package: &&String| {
+            lower
+                .strip_prefix(&package.to_ascii_lowercase())
+                .and_then(|rest| rest.strip_prefix(['_', '-']))
+                .is_some_and(|component| !component.is_empty())
+        };
+        if let Some(package) = packages.iter().find(component_of) {
             return package.clone();
         }
     }
@@ -499,6 +513,7 @@ mod tests {
             find_package(SQLite3 REQUIRED)
             find_package(Boost REQUIRED COMPONENTS system filesystem)
             find_package(Doxygen)   # found, never linked
+            find_package(OpenCV CONFIG REQUIRED)
             set(EXTRA_LIBS uuid ${CMAKE_DL_LIBS})
             list(APPEND EXTRA_LIBS "-lrt")
             add_library(app_core STATIC core/a.cpp)
@@ -511,7 +526,8 @@ mod tests {
                     Threads::Threads spdlog::spdlog
                     OpenSSL::SSL OpenSSL::Crypto
                     SQLite::SQLite3
-                    Boost::system Boost::filesystem
+                    Boost::system Boost::filesystem boost_regex
+                    opencv_core opencv_imgproc
                     PkgConfig::GTK3
                     $<$<PLATFORM_ID:Linux>:atomic>
                     $<TARGET_OBJECTS:app_core>
@@ -538,6 +554,7 @@ mod tests {
                 "Boost",
                 "CURL",
                 "GTK3",
+                "OpenCV",
                 "OpenSSL",
                 "SQLite3",
                 "Threads",
@@ -563,6 +580,11 @@ mod tests {
         };
         assert_eq!(written("OpenSSL"), vec!["OpenSSL::Crypto", "OpenSSL::SSL"]);
         assert_eq!(written("SQLite3"), vec!["SQLite::SQLite3"]);
+        assert_eq!(written("OpenCV"), vec!["opencv_core", "opencv_imgproc"]);
+        assert_eq!(
+            written("Boost"),
+            vec!["Boost::filesystem", "Boost::system", "boost_regex"]
+        );
         assert_eq!(written("dl"), vec!["dl"]);
         // Packages found but never linked come last, without links.
         assert_eq!(

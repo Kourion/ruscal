@@ -278,6 +278,7 @@ impl<'a> Walker<'a> {
                 library,
                 function,
                 site: site.clone(),
+                scope: None,
                 key: None,
             });
         }

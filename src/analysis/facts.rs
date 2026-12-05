@@ -218,6 +218,10 @@ pub struct LibraryCallFact {
     /// The library function, e.g. `vector::push_back`, `Vec::push`.
     pub function: String,
     pub site: Loc,
+    /// The library function's outermost namespace or class (`cv`,
+    /// `spdlog`, `std`), to tell the library of calls written with it where
+    /// the compiler did not find the library's headers.
+    pub scope: Option<String>,
     /// The callee's function key. A project header included as a system
     /// header (`-isystem`) makes a project function look like a library
     /// one; the link step turns such calls back into project calls.

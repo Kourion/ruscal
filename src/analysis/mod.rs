@@ -580,6 +580,10 @@ int run(int argc) {
     /// `debug`, `info` and `error` templates taking spdlog's format string.
     const LOGGING_PROJECT: &[(&str, &str)] = &[
         (
+            "CMakeLists.txt",
+            "find_package(spdlog REQUIRED)\nadd_executable(app app/main.cpp core/engine.cpp logging/logging.cpp)\ntarget_link_libraries(app PRIVATE spdlog::spdlog)\n",
+        ),
+        (
             "logging/logging.hpp",
             r#"#pragma once
 #include <memory>
@@ -619,7 +623,7 @@ Logger& Logger::instance() {
     return logger;
 }
 spdlog::logger& Logger::get() { return *logger_; }
-Logger::Logger() : logger_(std::make_shared<spdlog::logger>()) {}
+Logger::Logger() : logger_(spdlog::stdout_color_mt("krn")) {}
 void init(const char* pattern) { Logger::instance().get().set_pattern(pattern); }
 }  // namespace krn::logging
 "#,
@@ -694,6 +698,7 @@ int main() {
         (
             "stub/spdlog/spdlog.h",
             r#"#pragma once
+#include <memory>
 #include <string_view>
 namespace spdlog {
 template <typename... Args>
@@ -705,6 +710,7 @@ public:
     template <typename... Args> void error(format_string_t<Args...>, Args&&...) {}
     void set_pattern(const char*) {}
 };
+inline std::shared_ptr<logger> stdout_color_mt(const char*) { return std::make_shared<logger>(); }
 }  // namespace spdlog
 "#,
         ),
@@ -742,6 +748,20 @@ public:
                     "krn::logging::Logger::get".to_string()
                 )),
                 "{pairs:?}"
+            );
+        }
+        // The call in the constructor's member initialiser names spdlog
+        // whether its headers are found or not: then clang drops the
+        // initialiser, and the call is read from the text by its namespace.
+        for program in [&found, &missing] {
+            assert!(
+                library_uses(program).contains(&(
+                    "krn::logging::Logger::Logger".to_string(),
+                    "spdlog".to_string(),
+                    "spdlog::stdout_color_mt".to_string()
+                )),
+                "{:?}",
+                library_uses(program)
             );
         }
         // A call into spdlog that waits for the template's arguments still
@@ -805,6 +825,139 @@ public:
             BTreeSet::from([model::CallKind::Direct]),
             "a missing header does not stop the rest from resolving"
         );
+    }
+
+    /// (caller, library, library function) of every library call.
+    fn library_uses(program: &Program) -> BTreeSet<(String, String, String)> {
+        program
+            .library_calls
+            .iter()
+            .map(|c| {
+                (
+                    program.functions[c.caller].qualified.clone(),
+                    program.libraries[c.library].name.clone(),
+                    c.function.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn calls_written_with_a_library_namespace_count_without_its_headers() {
+        let program = analyse_files(
+            "namespace-calls",
+            &[
+                (
+                    "CMakeLists.txt",
+                    "find_package(OpenCV CONFIG REQUIRED)\nfind_package(spdlog REQUIRED)\nadd_executable(app main.cpp view.cpp util.cpp)\ntarget_link_libraries(app PRIVATE opencv_core opencv_highgui spdlog::spdlog)\n",
+                ),
+                (
+                    "main.cpp",
+                    "#include <opencv2/imgcodecs.hpp>\n#include <spdlog/spdlog.h>\nnamespace sl = spdlog;\nnamespace app { int run(); }\nint main(int argc, char** argv) {\n    cv::Mat image = cv::imread(argv[1]);\n    spdlog::info(\"read {}\", argv[1]);\n    sl::warn(\"twice\");\n    return app::run();\n}\n",
+                ),
+                (
+                    "view.cpp",
+                    "#include <opencv2/highgui.hpp>\nusing namespace cv;\nnamespace app {\nvoid show(const Mat& image, int delay) {\n    imshow(\"app\", image);\n    waitKey(delay);\n    auto done = [] {};\n    done();\n}\nint run() {\n    show(Mat(), 0);\n    return 0;\n}\n}\n",
+                ),
+                (
+                    "util.cpp",
+                    "namespace util {\nint twice(int x) { return mystery::scale(x, 2); }\n}\n",
+                ),
+            ],
+            &[],
+        );
+        let uses = library_uses(&program);
+        let expected: BTreeSet<(String, String, String)> = [
+            ("main", "OpenCV", "cv::imread"),
+            ("main", "spdlog", "spdlog::info"),
+            ("main", "spdlog", "spdlog::warn"),
+            ("app::show", "OpenCV", "cv::imshow"),
+            ("app::show", "OpenCV", "cv::waitKey"),
+        ]
+        .into_iter()
+        .map(|(c, l, f)| (c.to_string(), l.to_string(), f.to_string()))
+        .collect();
+        assert_eq!(uses, expected);
+        let opencv = program
+            .libraries
+            .iter()
+            .find(|l| l.name == "OpenCV")
+            .expect("OpenCV is listed");
+        assert_eq!(opencv.linked_as, vec!["opencv_core", "opencv_highgui"]);
+        assert!(call_pairs(&program).contains(&("app::run".to_string(), "app::show".to_string())));
+    }
+
+    #[test]
+    fn vendored_libraries_and_their_function_values_are_libraries() {
+        // `vcpkg install` in manifest mode puts the libraries into the
+        // project: they are found there, and stay libraries.
+        let program = analyse_files(
+            "vendored",
+            &[
+                (
+                    "CMakeLists.txt",
+                    "find_package(imgkit CONFIG REQUIRED)\nadd_executable(app main.cpp)\ntarget_link_libraries(app PRIVATE imgkit::imgkit)\n",
+                ),
+                (
+                    "vcpkg_installed/x64-linux/include/imgkit/filters.hpp",
+                    "#pragma once\nnamespace imgkit {\nvoid blur(int);\nvoid sharpen(int);\nint apply(void (*)(int), int);\ninline int level() { return 3; }\n}\n",
+                ),
+                (
+                    "vcpkg_installed/x64-linux/share/imgkit/imgkitConfig.cmake",
+                    "add_library(imgkit::imgkit SHARED IMPORTED)\ntarget_link_libraries(imgkit::imgkit INTERFACE internal_dep)\n",
+                ),
+                (
+                    "main.cpp",
+                    "#include <imgkit/filters.hpp>\nusing Filter = void (*)(int);\nstatic const Filter table[] = {imgkit::blur, &imgkit::sharpen};\nint main() {\n    Filter chosen = table[0];\n    chosen(1);\n    return imgkit::apply(imgkit::sharpen, imgkit::level());\n}\n",
+                ),
+            ],
+            &[],
+        );
+        assert!(
+            program.diagnostics.is_empty(),
+            "the headers are found: {:?}",
+            program.diagnostics
+        );
+        let modules: Vec<&str> = program.modules.iter().map(|m| m.path.as_str()).collect();
+        assert!(
+            !modules.iter().any(|m| m.contains("vcpkg_installed")),
+            "{modules:?}"
+        );
+        assert!(
+            !program
+                .functions
+                .iter()
+                .any(|f| f.qualified.starts_with("imgkit::")),
+            "imgkit's functions are no project functions"
+        );
+        let names: Vec<&str> = program.libraries.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["imgkit"],
+            "nothing from the vendored cmake files"
+        );
+        let uses: BTreeSet<(String, String)> = library_uses(&program)
+            .into_iter()
+            .map(|(caller, _, function)| {
+                let caller = if caller.starts_with("[static init]") {
+                    "[static init]".to_string()
+                } else {
+                    caller
+                };
+                (caller, function)
+            })
+            .collect();
+        let expected: BTreeSet<(String, String)> = [
+            ("[static init]", "imgkit::blur"),
+            ("[static init]", "imgkit::sharpen"),
+            ("main", "imgkit::apply"),
+            ("main", "imgkit::level"),
+            ("main", "imgkit::sharpen"),
+        ]
+        .into_iter()
+        .map(|(c, f)| (c.to_string(), f.to_string()))
+        .collect();
+        assert_eq!(uses, expected);
     }
 
     #[test]

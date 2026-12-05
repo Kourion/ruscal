@@ -86,10 +86,16 @@ was generated on Windows or in a container, ruscal logs that and scans the
 directory instead. The scan matches extensions without regard to case,
 follows symlinked directories once each, and skips build directories: those
 named `build`, `out`, `target` or `cmake-build-*`, and any that hold
-`CMakeCache.txt`, `build.ninja` or `compile_commands.json`. It parses each
-file with `-I` for the root, for `include/` and for every `include/` directory
-between the file and the root. Every parse adds `-w`, because clang would
-print a warning for each warning flag that only GCC knows.
+`CMakeCache.txt`, `build.ninja` or `compile_commands.json`. It also skips the
+directories package managers fill with other projects' code: `vcpkg/`,
+`vcpkg_installed/`, `_deps/` and `node_modules/`. What lies below them is a
+library's, even inside the root. It parses each file with `-I` for the root,
+for `include/` and for every `include/` directory between the file and the
+root, and with `-isystem` for each `vcpkg_installed/<triplet>/include` (or
+`vcpkg/installed/<triplet>/include`) up to four levels down, Linux triplets
+first, as vcpkg's CMake toolchain would pass them. Every parse adds `-w`,
+because clang would print a warning for each warning flag that only GCC
+knows.
 
 When clang reports an `#include` it cannot find, and a project directory
 holds that path, ruscal parses the file again with `-I` for that directory,
@@ -193,6 +199,30 @@ keeps those whose file is nearest to the caller's. A match becomes a call of
 kind "by name", drawn as a long grey dash, only where no other call joins the
 same two functions and the compiler saw no call of that name on that line.
 
+A constructor's body starts at its member initialisers. When clang drops them
+all, because a member's type comes from a missing header, ruscal reads where
+they start from the text, so `logger_(spdlog::stdout_color_mt("app"))` is
+read too.
+
+A C++ call that matches no project function can still be a library's, which
+is how a library whose headers clang did not find gets its calls:
+
+| Written | Library |
+|---|---|
+| `ns::name(…)`, `ns::C::name(…)` | the library of `ns`, after a namespace alias |
+| `name(…)` after `using namespace ns;` | the library of `ns`, when it is the only library a `using namespace` names whose headers the file's translation units did not find. A name that starts with a capital or names a project function, variable, parameter or field is skipped |
+
+The library of a namespace (or of a class outside any namespace) is, in
+order: `std` for `std`; the library of the functions in it that the compiler
+did resolve elsewhere (`LibraryCallFact::scope`); a library with the same name or
+one differing by a version or suffix, or through a short list of aliases
+(`cv` is `OpenCV`, `testing` is `GTest`), first among the libraries whose
+headers were missing, then among all; else the only library whose headers the
+file itself includes and clang did not find. A namespace or class of a
+project function is never a library's. Where clang found a library's headers,
+the calls it did not resolve are not counted again: `cv::Size(…)` is the
+constructor of `cv::Size_`, already counted under that name.
+
 ## Function-pointer tracking
 
 `points_to` is a flow-insensitive points-to analysis in the style of Andersen,
@@ -222,7 +252,11 @@ Each call into code outside the project records only the library name.
   becomes `SQLite3`. A value that the compiler converts to a
   library type on its way into a parameter, such as a string literal into
   spdlog's format string, is no call of the caller's. A call in a template
-  that waits for its arguments' types still names its library.
+  that waits for its arguments' types still names its library. A library
+  function named as a value, not called, counts the same: `cv::equalizeHist`
+  in a table of function pointers, a callback passed to a library, a
+  `std::function` made from one. A file inside a package manager's directory
+  (`vcpkg_installed/`, `_deps/`) is outside the project.
 - Rust uses the crate, named after the direct dependency it comes through. The
   standard library crates are all `std`.
 
@@ -244,7 +278,9 @@ outside build directories, without running CMake: the packages of
 - A namespaced target is named after its namespace, so `OpenSSL::SSL` and
   `OpenSSL::Crypto` are one library `OpenSSL`. A `find_package` name that
   matches either part sets the spelling: `SQLite::SQLite3` after
-  `find_package(SQLite3)` is `SQLite3`. `PkgConfig::GTK3` is `GTK3`.
+  `find_package(SQLite3)` is `SQLite3`. `PkgConfig::GTK3` is `GTK3`. A
+  package's targets without a namespace belong to it: after
+  `find_package(OpenCV)`, `opencv_core` and `opencv_imgproc` are `OpenCV`.
 - A header matches one of these names when it is spelled the same, ignoring
   case and a `lib` prefix, or through a short list of aliases, such as
   `bzlib` for `BZip2`; failing that, when one adds a version or a `_` or `-`
