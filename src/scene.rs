@@ -127,11 +127,37 @@ pub enum TagKind {
 pub struct Tag {
     pub label: String,
     pub kind: TagKind,
+    /// The box includes the library's headers but calls nothing in it. Such
+    /// a tag carries a small "i" in its top right corner.
+    pub include_only: bool,
     /// What the tag stands for, for the tooltip.
     pub tooltip: String,
     /// Where it is drawn: `[left, top, right, bottom]`. "+3" stands in for
     /// tags that do not fit.
     pub rect: [f32; 4],
+}
+
+impl Tag {
+    /// Extra width of an include-only tag, so its mark clears the label.
+    pub const MARK_ROOM: f32 = 5.0;
+
+    /// Where the label is centred: left of the mark on an include-only tag.
+    pub fn label_center(&self) -> [f32; 2] {
+        let [l, t, r, b] = self.rect;
+        let room = if self.include_only {
+            Self::MARK_ROOM
+        } else {
+            0.0
+        };
+        [(l + r - room) / 2.0, (t + b) / 2.0]
+    }
+
+    /// Centre and radius of the "i" mark of an include-only tag, on its top
+    /// right corner.
+    pub fn mark(&self) -> Option<([f32; 2], f32)> {
+        let [_, t, r, _] = self.rect;
+        self.include_only.then_some(([r - 1.5, t + 1.5], 4.5))
+    }
 }
 
 /// A framed group of boxes set aside from the graph, such as the utility

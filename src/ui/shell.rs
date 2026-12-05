@@ -541,15 +541,15 @@ fn legend(ui: &mut Ui, scene: &Scene) {
             }
         }
     }
-    let mut kinds: Vec<TagKind> = Vec::new();
+    let mut kinds: Vec<(TagKind, bool)> = Vec::new();
     for tag in scene.nodes.iter().flat_map(|n| &n.tags) {
-        if !kinds.contains(&tag.kind) {
-            kinds.push(tag.kind);
+        if !kinds.contains(&(tag.kind, tag.include_only)) {
+            kinds.push((tag.kind, tag.include_only));
         }
     }
-    kinds.sort_by_key(|k| *k as u8);
-    for kind in kinds {
-        let (fill, border, text) = theme::tag(kind);
+    kinds.sort_by_key(|(k, include_only)| (*k as u8, *include_only));
+    for (kind, include_only) in kinds {
+        let (fill, border, text) = theme::tag(kind, include_only);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 14.0), egui::Sense::hover());
             let pill = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 11.0));
@@ -567,9 +567,22 @@ fn legend(ui: &mut Ui, scene: &Scene) {
                 egui::FontId::monospace(8.0),
                 text,
             );
-            ui.label(match kind {
-                TagKind::Utility => "calls this utility module",
-                TagKind::Library => "calls into this library",
+            if include_only {
+                let (circle, letter) = theme::include_mark();
+                let center = pill.right_top() + egui::vec2(-1.0, 1.0);
+                ui.painter().circle_filled(center, 4.0, circle);
+                ui.painter().text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    "i",
+                    egui::FontId::proportional(7.0),
+                    letter,
+                );
+            }
+            ui.label(match (kind, include_only) {
+                (TagKind::Utility, _) => "calls this utility module",
+                (TagKind::Library, false) => "calls into this library",
+                (TagKind::Library, true) => "includes this library, calls nothing in it",
             });
         });
     }

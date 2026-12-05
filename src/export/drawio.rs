@@ -190,7 +190,7 @@ fn node_cell(cells: &mut String, index: usize, node: &Node, tag_row: f32) {
     // Tags: children of the box, so they move with it.
     let (left, top) = (node.center[0] - w / 2.0, node.center[1] - h / 2.0);
     for (k, tag) in node.tags.iter().enumerate() {
-        let (fill, border, text) = palette::tag(tag.kind);
+        let (fill, border, text) = palette::tag(tag.kind, tag.include_only);
         let style = format!(
             "rounded=1;arcSize=20;html=1;fillColor={};strokeColor={};fontColor={};fontFamily={MONOSPACE};\
              fontSize=9;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;",
@@ -209,6 +209,24 @@ fn node_cell(cells: &mut String, index: usize, node: &Node, tag_row: f32) {
             round(r - l),
             round(b - t)
         );
+        if let Some(([x, y], radius)) = tag.mark() {
+            let (circle, letter) = palette::INCLUDE_MARK;
+            let style = format!(
+                "ellipse;html=1;fillColor={};strokeColor=none;fontColor={};fontFamily=Helvetica;\
+                 fontSize=7;fontStyle=1;align=center;verticalAlign=middle;spacing=0;",
+                circle.hex(),
+                letter.hex()
+            );
+            let _ = write!(
+                cells,
+                r#"<mxCell id="n{index}t{k}i" value="i" style="{}" vertex="1" parent="n{index}"><mxGeometry x="{}" y="{}" width="{}" height="{}" as="geometry"/></mxCell>"#,
+                xml_escape(&style),
+                round(x - radius - left),
+                round(y - radius - top),
+                round(2.0 * radius),
+                round(2.0 * radius)
+            );
+        }
     }
 }
 

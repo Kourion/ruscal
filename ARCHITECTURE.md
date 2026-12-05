@@ -42,7 +42,8 @@ A module group has parts that make sense alone. Its `mod.rs` puts them in
 sequence.
 
 - `analysis/`: `project` finds the C++ files with their compiler flags and the
-  Cargo manifest. `extract` turns C++ into facts and is the only user of
+  Cargo manifest. `cmake` reads which libraries the CMake files find and
+  link. `extract` turns C++ into facts and is the only user of
   libclang. `rust` turns Rust into facts and is the only user of
   rust-analyzer. `link` merges the facts and calls `points_to`, a solver over
   integers that knows neither language. `facts` is the vocabulary between
@@ -85,10 +86,16 @@ was generated on Windows or in a container, ruscal logs that and scans the
 directory instead. The scan matches extensions without regard to case,
 follows symlinked directories once each, and skips build directories: those
 named `build`, `out`, `target` or `cmake-build-*`, and any that hold
-`CMakeCache.txt`, `build.ninja` or `compile_commands.json`. It parses each
-file with `-I` for the root, for `include/` and for every `include/` directory
-between the file and the root. Every parse adds `-w`, because clang would
-print a warning for each warning flag that only GCC knows.
+`CMakeCache.txt`, `build.ninja` or `compile_commands.json`. It also skips the
+directories package managers fill with other projects' code: `vcpkg/`,
+`vcpkg_installed/`, `_deps/` and `node_modules/`. What lies below them is a
+library's, even inside the root. It parses each file with `-I` for the root,
+for `include/` and for every `include/` directory between the file and the
+root, and with `-isystem` for each `vcpkg_installed/<triplet>/include` (or
+`vcpkg/installed/<triplet>/include`) up to four levels down, Linux triplets
+first, as vcpkg's CMake toolchain would pass them. Every parse adds `-w`,
+because clang would print a warning for each warning flag that only GCC
+knows.
 
 When clang reports an `#include` it cannot find, and a project directory
 holds that path, ruscal parses the file again with `-I` for that directory,
@@ -192,6 +199,30 @@ keeps those whose file is nearest to the caller's. A match becomes a call of
 kind "by name", drawn as a long grey dash, only where no other call joins the
 same two functions and the compiler saw no call of that name on that line.
 
+A constructor's body starts at its member initialisers. When clang drops them
+all, because a member's type comes from a missing header, ruscal reads where
+they start from the text, so `logger_(spdlog::stdout_color_mt("app"))` is
+read too.
+
+A C++ call that matches no project function can still be a library's, which
+is how a library whose headers clang did not find gets its calls:
+
+| Written | Library |
+|---|---|
+| `ns::name(…)`, `ns::C::name(…)` | the library of `ns`, after a namespace alias |
+| `name(…)` after `using namespace ns;` | the library of `ns`, when it is the only library a `using namespace` names whose headers the file's translation units did not find. A name that starts with a capital or names a project function, variable, parameter or field is skipped |
+
+The library of a namespace (or of a class outside any namespace) is, in
+order: `std` for `std`; the library of the functions in it that the compiler
+did resolve elsewhere (`LibraryCallFact::scope`); a library with the same name or
+one differing by a version or suffix, or through a short list of aliases
+(`cv` is `OpenCV`, `testing` is `GTest`), first among the libraries whose
+headers were missing, then among all; else the only library whose headers the
+file itself includes and clang did not find. A namespace or class of a
+project function is never a library's. Where clang found a library's headers,
+the calls it did not resolve are not counted again: `cv::Size(…)` is the
+constructor of `cv::Size_`, already counted under that name.
+
 ## Function-pointer tracking
 
 `points_to` is a flow-insensitive points-to analysis in the style of Andersen,
@@ -216,17 +247,66 @@ Each call into code outside the project records only the library name.
 
 - C++ uses the header of the callee. The standard library is `std`, C and
   POSIX headers are `libc`, and other headers take their include directory's
-  name. A matching `find_package` name from the project's CMake files wins, so
-  `pthread.h` becomes `Threads`. A value that the compiler converts to a
+  name. A name the project's CMake files give a library wins, so `pthread.h`
+  becomes `Threads`, `openssl/ssl.h` becomes `OpenSSL` and `sqlite3.h`
+  becomes `SQLite3`. A value that the compiler converts to a
   library type on its way into a parameter, such as a string literal into
   spdlog's format string, is no call of the caller's. A call in a template
-  that waits for its arguments' types still names its library.
+  that waits for its arguments' types still names its library. A library
+  function named as a value, not called, counts the same: `cv::equalizeHist`
+  in a table of function pointers, a callback passed to a library, a
+  `std::function` made from one. A file inside a package manager's directory
+  (`vcpkg_installed/`, `_deps/`) is outside the project.
 - Rust uses the crate, named after the direct dependency it comes through. The
   standard library crates are all `std`.
 
+`cmake` reads the names from every `CMakeLists.txt` and `*.cmake` file
+outside build directories, without running CMake: the packages of
+`find_package` and `pkg_check_modules`, and the libraries of
+`target_link_libraries` and `link_libraries`.
+
+- Targets the project defines with `add_library` or `add_executable`, and
+  their aliases, are not libraries. Neither is a linked name that nothing
+  calls or includes and that is also the name of a project module: the build
+  files probably define it in a way ruscal does not read, such as a function
+  of their own.
+- `set`, `list(APPEND)`, `${PROJECT_NAME}`, `${CMAKE_DL_LIBS}` and
+  `${CMAKE_THREAD_LIBS_INIT}` are expanded, and an unknown `${Foo_LIBRARIES}`
+  stands for `Foo`. A generator expression counts as its value, so
+  `$<$<CONFIG:Debug>:foo>` links `foo`. `if` conditions are not evaluated:
+  every branch counts.
+- A namespaced target is named after its namespace, so `OpenSSL::SSL` and
+  `OpenSSL::Crypto` are one library `OpenSSL`. A `find_package` name that
+  matches either part sets the spelling: `SQLite::SQLite3` after
+  `find_package(SQLite3)` is `SQLite3`. `PkgConfig::GTK3` is `GTK3`. A
+  package's targets without a namespace belong to it: after
+  `find_package(OpenCV)`, `opencv_core` and `opencv_imgproc` are `OpenCV`.
+- A header matches one of these names when it is spelled the same, ignoring
+  case and a `lib` prefix, or through a short list of aliases, such as
+  `bzlib` for `BZip2`; failing that, when one adds a version or a `_` or `-`
+  suffix to the other (`sqlite3` and `SQLite`, `nlohmann` and
+  `nlohmann_json`), or when a directory further up the header's path matches
+  (`qt6/QtCore/qstring.h` is `Qt6`).
+
+Every parse keeps libclang's detailed preprocessing record, which holds the
+`#include` directives. `extract` follows them from the source file through
+the project's own headers and records each project file's includes of
+library headers, one per file and library. A header that clang did not find
+counts only when its path names a library the CMake files name, such as
+`spdlog/spdlog.h` for a linked `spdlog`, because a generated project header
+would look the same. The model keeps the module of each include and whether
+its header was found.
+
 The graph thread treats utility modules and libraries alike. It removes their
 arrows, adds a tag to each caller, and lists them in panels to the right of
-the graph.
+the graph. In the overview, a module that includes a library but calls
+nothing in it gets an include-only tag, drawn fainter with an "i" in its top
+right corner, and the panel lists every linked library, used or not. Each
+library box counts the modules that call it and those that only include it.
+A module view lists in its panel the libraries that the module's files
+include. A change to a CMake file analyses again, and when the library names
+change every translation unit is parsed again, because headers are named
+after them.
 
 ## Layout
 

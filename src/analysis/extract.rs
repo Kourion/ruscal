@@ -29,8 +29,8 @@ use clang::{Accessibility, Clang, Entity, EntityKind as K, Index, Linkage, Type,
 
 use super::by_name;
 use super::facts::{
-    Access, CallFact, Callee, FlowFact, FnFact, FnKind, IndirectKind, LibraryCallFact, Loc,
-    SlotFact, SlotKindFact, Span, TuFacts, TuSpec, Val, is_header,
+    Access, CallFact, Callee, FlowFact, FnFact, FnKind, IndirectKind, LibraryCallFact,
+    LibraryIncludeFact, Loc, SlotFact, SlotKindFact, Span, TuFacts, TuSpec, Val, is_header,
 };
 
 /// Namespaces whose functions never count as a public interface.
@@ -72,7 +72,9 @@ impl Extractor<'_> {
 
     /// Parses one translation unit and returns its facts. `root` must be the
     /// canonical project root; only declarations below it are recorded.
-    pub fn extract(&mut self, root: &Path, spec: &TuSpec, packages: &[String]) -> TuFacts {
+    /// `libraries` are the names of the libraries the build files name,
+    /// linked ones first; headers are named after them where they match.
+    pub fn extract(&mut self, root: &Path, spec: &TuSpec, libraries: &[String]) -> TuFacts {
         let started = Instant::now();
         let mut facts = TuFacts {
             main_file: spec.file.clone(),
@@ -96,11 +98,14 @@ impl Extractor<'_> {
         // going after fatal errors and do not count errors at all.
         args.push("-ferror-limit=0".to_string());
         args.push("-Wno-fatal-errors".to_string());
+        // The detailed record holds the `#include` directives that
+        // `record_includes` reads.
         let parsed = index
             .parser(&spec.file)
             .arguments(&args)
             .skip_function_bodies(false)
             .keep_going(true)
+            .detailed_preprocessing_record(true)
             .parse();
         match parsed {
             Err(err) => {
@@ -113,7 +118,7 @@ impl Extractor<'_> {
                 ));
             }
             Ok(tu) => {
-                let mut walker = Walker::new(root, &spec.args, packages, &mut facts);
+                let mut walker = Walker::new(root, &spec.args, libraries, &mut facts);
                 for diagnostic in tu.get_diagnostics() {
                     if diagnostic.get_severity() >= Severity::Error {
                         let at = diagnostic.get_location().get_file_location();
@@ -129,6 +134,9 @@ impl Extractor<'_> {
                     }
                 }
                 walker.visit_translation_unit(tu.get_entity());
+                if let Some(main) = tu.get_file(&spec.file) {
+                    walker.record_includes(main);
+                }
                 walker.finish();
             }
         }
@@ -188,8 +196,8 @@ struct Walker<'f> {
     root: PathBuf,
     /// `-I`/`-isystem` directories, longest first, to name libraries by.
     include_dirs: Vec<PathBuf>,
-    /// `find_package` names of the project.
-    packages: Vec<String>,
+    /// Libraries the build files name, linked ones first.
+    known_libraries: Vec<String>,
     library_names: HashMap<PathBuf, String>,
     library_seen: HashSet<(String, String, String)>,
     facts: &'f mut TuFacts,
@@ -430,11 +438,11 @@ fn named_parameters(list: &[u8]) -> bool {
 }
 
 impl<'f> Walker<'f> {
-    fn new(root: &Path, args: &[String], packages: &[String], facts: &'f mut TuFacts) -> Self {
+    fn new(root: &Path, args: &[String], libraries: &[String], facts: &'f mut TuFacts) -> Self {
         Walker {
             root: root.to_path_buf(),
             include_dirs: include_dirs(args),
-            packages: packages.to_vec(),
+            known_libraries: libraries.to_vec(),
             library_names: HashMap::new(),
             library_seen: HashSet::new(),
             facts,
@@ -468,17 +476,23 @@ impl<'f> Walker<'f> {
     // ----- locations -------------------------------------------------------
 
     /// Path relative to the root, or `None` for files outside the project.
+    /// What a package manager put inside the root (`vcpkg_installed/`) is
+    /// outside it.
     fn relative(&mut self, path: &Path) -> Option<String> {
         if let Some(cached) = self.path_cache.get(path) {
             return cached.clone();
         }
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let relative = canonical.strip_prefix(&self.root).ok().map(|r| {
-            r.components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/")
-        });
+        let relative = canonical
+            .strip_prefix(&self.root)
+            .ok()
+            .map(|r| {
+                r.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .filter(|r| !super::project::in_package_dir(r));
         self.path_cache.insert(path.to_path_buf(), relative.clone());
         relative
     }
@@ -502,7 +516,9 @@ impl<'f> Walker<'f> {
 
     fn visit_translation_unit(&mut self, tu: Entity<'_>) {
         for child in tu.get_children() {
-            if child.is_in_system_header() {
+            // Macros and includes come from the preprocessing record; they
+            // declare nothing.
+            if child.is_in_system_header() || child.is_preprocessing() {
                 continue;
             }
             let Some(loc) = self.loc_of(&child) else {
@@ -548,6 +564,23 @@ impl<'f> Walker<'f> {
             K::UnexposedDecl => self.unexposed_declaration(e, ctx),
             K::CallExpr => {
                 self.call(e, ctx);
+                // The name of the function called is no reference to it;
+                // the object of a method call is walked.
+                let called = e.get_reference();
+                for child in e.get_children() {
+                    let callee = strip(child);
+                    if called.is_some()
+                        && matches!(callee.get_kind(), K::DeclRefExpr | K::MemberRefExpr)
+                        && callee.get_reference() == called
+                    {
+                        self.walk_children(callee, ctx);
+                    } else {
+                        self.walk(child, ctx);
+                    }
+                }
+            }
+            K::DeclRefExpr | K::MemberRefExpr => {
+                self.library_function_reference(e, ctx);
                 self.walk_children(e, ctx);
             }
             K::UnexposedExpr => {
@@ -744,11 +777,18 @@ impl<'f> Walker<'f> {
         if file != end_file {
             return None; // a body put together by macros
         }
+        let (mut line, mut column) = (begin.line, begin.column);
+        if e.get_kind() == K::Constructor
+            && start.get_kind() != K::MemberRef
+            && let Some(at) = self.initialisers_start(e, &file, (line, column))
+        {
+            (line, column) = at;
+        }
         Some((
             Loc {
                 file: file.clone(),
-                line: begin.line,
-                column: begin.column,
+                line,
+                column,
             },
             Loc {
                 file,
@@ -756,6 +796,36 @@ impl<'f> Walker<'f> {
                 column: end.column,
             },
         ))
+    }
+
+    /// Where a constructor's member initialisers start, read from the
+    /// text when the compiler dropped them all: an initialiser whose type
+    /// or argument comes from a header that was not found
+    /// (`logger_(spdlog::stdout_color_mt("app"))`). `body` is where the
+    /// body starts.
+    fn initialisers_start(
+        &mut self,
+        ctor: Entity<'_>,
+        file: &str,
+        body: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let name = ctor.get_location()?.get_file_location();
+        let source = self.source(file)?;
+        let code = &source.code;
+        let mut i = source.offset(name.line, name.column)?;
+        while code.get(i).is_some_and(|&b| is_word(b)) {
+            i += 1;
+        }
+        i = skip_space(code, i);
+        let close = matching(code, i)?;
+        let body = source.offset(body.0, body.1)?;
+        let between = code.get(close + 1..body)?;
+        let colon = (0..between.len()).find(|&k| {
+            between[k] == b':'
+                && between.get(k + 1) != Some(&b':')
+                && (k == 0 || between[k - 1] != b':')
+        })?;
+        Some(source.position(close + 1 + colon))
     }
 
     fn parameters(&mut self, function: Entity<'_>, key: &str) {
@@ -1320,6 +1390,89 @@ impl<'f> Walker<'f> {
         }
     }
 
+    /// A library function named as a value, not called: put into a table of
+    /// function pointers, passed as a callback, stored in a
+    /// `std::function`. Its library is used all the same.
+    fn library_function_reference(&mut self, e: Entity<'_>, ctx: &Ctx) {
+        let Some(target) = e.get_reference() else {
+            return;
+        };
+        // A project function in a header included as a system header is no
+        // library's.
+        if !is_function_kind(target.get_kind()) || self.loc_of(&target).is_some() {
+            return;
+        }
+        let Some(site) = self.loc_of(&e) else { return };
+        let caller = self.caller(ctx, &site);
+        self.note_library_call(&caller, target, &site);
+    }
+
+    /// The library a header outside the project belongs to.
+    fn library_of(&mut self, header: PathBuf) -> String {
+        if let Some(name) = self.library_names.get(&header) {
+            return name.clone();
+        }
+        let name = library_name(&header, &self.include_dirs, &self.known_libraries);
+        self.library_names.insert(header, name.clone());
+        name
+    }
+
+    /// Records the `#include` directives of project files that name a
+    /// library's header, following includes of project headers from `main`.
+    /// A header the compiler did not find counts when its path names a
+    /// library the build files name (`spdlog/spdlog.h` for `spdlog`), since
+    /// a missing project header would be named like a library too.
+    fn record_includes(&mut self, main: clang::source::File<'_>) {
+        let mut stack = vec![main];
+        let mut visited = HashSet::new();
+        let mut recorded = HashSet::new();
+        let main_file = self.relative(&main.get_path());
+        while let Some(file) = stack.pop() {
+            let path = file.get_path();
+            if !visited.insert(path.clone()) {
+                continue;
+            }
+            let Some(from) = self.relative(&path) else {
+                continue;
+            };
+            if Some(&from) != main_file.as_ref() {
+                self.facts.included_files.push(from.clone());
+            }
+            for directive in file.get_includes() {
+                let Some(at) = directive.get_location() else {
+                    continue;
+                };
+                let at = at.get_file_location();
+                let header = directive.get_name().unwrap_or_default();
+                let (library, found) = match directive.get_file() {
+                    Some(included) if self.relative(&included.get_path()).is_some() => {
+                        stack.push(included);
+                        continue;
+                    }
+                    Some(included) => (self.library_of(included.get_path()), true),
+                    None => match missing_library(&header, &self.known_libraries) {
+                        Some(library) => (library, false),
+                        None => continue,
+                    },
+                };
+                if recorded.insert((from.clone(), library.clone())) {
+                    self.facts.library_includes.push(LibraryIncludeFact {
+                        site: Loc {
+                            file: from.clone(),
+                            line: at.line,
+                            column: at.column,
+                        },
+                        library,
+                        header,
+                        found,
+                    });
+                }
+            }
+        }
+        self.facts.included_files.sort();
+        self.facts.included_files.dedup();
+    }
+
     /// Notes which library a call goes to; the library itself is not walked.
     fn note_library_call(&mut self, caller: &str, target: Entity<'_>, site: &Loc) {
         let Some(header) = target
@@ -1329,16 +1482,11 @@ impl<'f> Walker<'f> {
         else {
             return;
         };
-        let library = match self.library_names.get(&header) {
-            Some(name) => name.clone(),
-            None => {
-                let name = library_name(&header, &self.include_dirs, &self.packages);
-                self.library_names.insert(header, name.clone());
-                name
-            }
-        };
+        let library = self.library_of(header);
         let name = target.get_name().unwrap_or_default();
-        let scopes: Vec<String> = scope_names(target)
+        let all_scopes = scope_names(target);
+        let scope = all_scopes.first().cloned();
+        let scopes: Vec<String> = all_scopes
             .into_iter()
             .filter(|s| !s.starts_with("__") && s != "std")
             .collect();
@@ -1355,6 +1503,7 @@ impl<'f> Walker<'f> {
             library,
             function,
             site: site.clone(),
+            scope,
             key: function_key(target),
         };
         if in_project_file
@@ -2352,9 +2501,24 @@ const LIBC_DIRS: &[&str] = &[
     "arpa",
     "net",
 ];
-/// What a library's headers are called when they differ from its CMake package.
-const PACKAGE_ALIASES: &[(&str, &str)] =
-    &[("Threads", "pthread"), ("OpenGL", "GL"), ("CURL", "curl")];
+/// What a library's headers are called when they differ from the name the
+/// build files give it.
+const HEADER_ALIASES: &[(&str, &str)] = &[
+    ("Threads", "pthread"),
+    ("OpenGL", "GL"),
+    ("CURL", "curl"),
+    ("BZip2", "bzlib"),
+    ("JPEG", "jpeglib"),
+    ("GTest", "gmock"),
+    ("z", "zlib"),
+    ("ssl", "openssl"),
+    ("dl", "dlfcn"),
+    ("m", "math"),
+];
+/// Directories in a header's path that say nothing about its library.
+const GENERIC_DIRS: &[&str] = &[
+    "", "/", "usr", "local", "opt", "include", "inc", "lib", "lib64", "share", "src", "home",
+];
 
 /// The include directories in compiler arguments, longest first, then the
 /// system include roots.
@@ -2389,9 +2553,12 @@ fn include_dirs(args: &[String]) -> Vec<PathBuf> {
 
 /// Names the library a header belongs to: `std` for the C++ standard
 /// library, `libc` for the C library and POSIX, otherwise the directory below
-/// the include root (`SDL2/SDL.h` is `SDL2`) or the header's name, spelled
-/// like the project's `find_package` name when one matches.
-pub fn library_name(header: &Path, include_dirs: &[PathBuf], packages: &[String]) -> String {
+/// the include root (`SDL2/SDL.h` is `SDL2`) or the header's name. Where that
+/// name matches a library the build files name (`known`), it takes that
+/// library's spelling: `pthread.h` is `Threads`, `openssl/ssl.h` is
+/// `OpenSSL`, `sqlite3.h` is `SQLite3`. Failing that, a directory further up
+/// may name a known library: `qt6/QtCore/qstring.h` is `Qt6`.
+pub fn library_name(header: &Path, include_dirs: &[PathBuf], known: &[String]) -> String {
     let parts: Vec<String> = header
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_string())
@@ -2422,43 +2589,142 @@ pub fn library_name(header: &Path, include_dirs: &[PathBuf], packages: &[String]
                 .map(|c| c.as_os_str().to_string_lossy().to_string())
                 .collect::<Vec<_>>()
         })
-        .unwrap_or_else(|| parts.iter().rev().take(1).cloned().collect());
+        .unwrap_or_else(|| {
+            // Not below a known include directory: below the last `include`
+            // in its path, else the file alone.
+            let from = parts
+                .iter()
+                .rposition(|p| p == "include")
+                .filter(|&i| i + 1 < parts.len())
+                .map_or(parts.len().saturating_sub(1), |i| i + 1);
+            parts[from..].to_vec()
+        });
     // The multiarch directory (`x86_64-linux-gnu/…`) holds C library parts.
     let below: Vec<String> = match below.first() {
         Some(first) if first.contains("-linux-") && below.len() > 1 => below[1..].to_vec(),
         _ => below,
     };
-    let stem = |file: &str| file.split('.').next().unwrap_or(file).to_string();
     let name = match below.as_slice() {
         [file] => stem(file),
         [dir, ..] => dir.clone(),
         [] => stem(parts.last().map_or("", String::as_str)),
     };
-    for package in packages {
-        let alias = PACKAGE_ALIASES
-            .iter()
-            .find(|(p, _)| p == package)
-            .map(|(_, a)| *a);
-        // `libssh2_sftp.h` belongs to the Libssh2 package.
-        let lower = name.to_ascii_lowercase();
-        let extends = |base: &str| {
-            lower
-                .strip_prefix(&base.to_ascii_lowercase())
-                .is_some_and(|rest| rest.starts_with(['_', '-']))
-        };
-        if package.eq_ignore_ascii_case(&name)
-            || alias.is_some_and(|a| a.eq_ignore_ascii_case(&name))
-            || extends(package)
-        {
-            return package.clone();
-        }
+    if let Some(library) = known_library(&name, known) {
+        return library;
     }
     if (below.len() == 1 && LIBC_HEADERS.contains(&name.as_str()))
         || (below.len() > 1 && LIBC_DIRS.contains(&name.as_str()))
     {
         return "libc".to_string();
     }
-    name
+    parts[..parts.len().saturating_sub(1)]
+        .iter()
+        .rev()
+        .filter(|dir| !GENERIC_DIRS.contains(&dir.as_str()) && !dir.contains("-linux-"))
+        .find_map(|dir| known_library(dir, known))
+        .unwrap_or(name)
+}
+
+/// The library a header the compiler did not find belongs to, from its path
+/// as written in the `#include`: only a library the build files name.
+pub fn missing_library(written: &str, known: &[String]) -> Option<String> {
+    let parts: Vec<&str> = written
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    let name = match parts.as_slice() {
+        [file] => stem(file),
+        [dir, ..] => dir.to_string(),
+        [] => return None,
+    };
+    known_library(&name, known).or_else(|| {
+        parts[..parts.len() - 1]
+            .iter()
+            .rev()
+            .find_map(|dir| known_library(dir, known))
+    })
+}
+
+/// Namespaces that differ from the name of their library.
+const NAMESPACE_ALIASES: &[(&str, &str)] = &[
+    ("OpenCV", "cv"),
+    ("GTest", "testing"),
+    ("pugixml", "pugi"),
+    ("jsoncpp", "Json"),
+    ("cppzmq", "zmq"),
+    ("ZeroMQ", "zmq"),
+    ("SFML", "sf"),
+    ("Microsoft.GSL", "gsl"),
+    ("range-v3", "ranges"),
+];
+
+/// Of `libraries`, the one a namespace (or a class in no namespace) is
+/// named after: the same name as its library (`spdlog`, `fmt`), one
+/// differing by a version or suffix (`Eigen` is `Eigen3`, `nlohmann` is
+/// `nlohmann_json`), or a known alias (`cv` is `OpenCV`).
+pub fn namespace_library(namespace: &str, libraries: &[String]) -> Option<String> {
+    let plain_namespace = plain(namespace);
+    NAMESPACE_ALIASES
+        .iter()
+        .filter(|(_, alias)| plain(alias) == plain_namespace)
+        .find_map(|(library, _)| libraries.iter().find(|l| l.as_str() == *library))
+        .cloned()
+        .or_else(|| known_library(namespace, libraries))
+}
+
+/// A file name without its extensions.
+fn stem(file: &str) -> String {
+    file.split('.').next().unwrap_or(file).to_string()
+}
+
+/// The known library a header name or directory stands for: one spelled the
+/// same (ignoring case and a `lib` prefix) or through [`HEADER_ALIASES`];
+/// failing that, one that differs by a version or a suffix (`libssh2_sftp`
+/// is `Libssh2`, `sqlite3` is `SQLite`, `gtk` is `GTK3`, `nlohmann` is
+/// `nlohmann_json`).
+fn known_library(name: &str, known: &[String]) -> Option<String> {
+    let name = plain(name);
+    known
+        .iter()
+        .find(|library| spellings(library).contains(&name))
+        .or_else(|| {
+            known.iter().find(|library| {
+                spellings(library).iter().any(|s| {
+                    s.len() > 1 && name.len() > 1 && (extends(&name, s) || extends(s, &name))
+                })
+            })
+        })
+        .cloned()
+}
+
+/// A library's name and the [`HEADER_ALIASES`] of its headers, plain.
+fn spellings(library: &str) -> Vec<String> {
+    std::iter::once(plain(library))
+        .chain(
+            HEADER_ALIASES
+                .iter()
+                .filter(|(l, _)| *l == library)
+                .map(|(_, alias)| plain(alias)),
+        )
+        .collect()
+}
+
+/// Lowercase, without a `lib` prefix: `LibLZMA` and `lzma` are the same.
+fn plain(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    match lower.strip_prefix("lib") {
+        Some(rest) if rest.len() > 1 => rest.to_string(),
+        _ => lower,
+    }
+}
+
+/// `name` is `base` followed by a version and/or a `_` or `-` suffix:
+/// `sqlite3` and `libssh2_sftp`, not `zlibrary`.
+fn extends(name: &str, base: &str) -> bool {
+    name.strip_prefix(base).is_some_and(|rest| {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.is_empty() || rest.starts_with(['_', '-'])
+    }) && name != base
 }
 
 #[cfg(test)]
@@ -2539,5 +2805,66 @@ mod tests {
             name("/usr/lib/llvm-18/lib/clang/18/include/stddef.h"),
             "libc"
         );
+    }
+
+    #[test]
+    fn headers_take_the_names_the_build_links_them_by() {
+        let dirs = include_dirs(&[
+            "-isystem".to_string(),
+            "/usr/include/x86_64-linux-gnu/qt6/QtCore".to_string(),
+            "-I/usr/include/eigen3".to_string(),
+            "-I/usr/include/gtk-3.0".to_string(),
+        ]);
+        let known: Vec<String> = [
+            "SQLite3",
+            "LibLZMA",
+            "BZip2",
+            "OpenSSL",
+            "Qt6",
+            "Eigen3",
+            "GTK3",
+            "nlohmann_json",
+            "Protobuf",
+            "OpenGL",
+            "dl",
+            "uuid",
+        ]
+        .map(String::from)
+        .to_vec();
+        let name = |h: &str| library_name(Path::new(h), &dirs, &known);
+        assert_eq!(name("/usr/include/sqlite3.h"), "SQLite3");
+        assert_eq!(name("/usr/include/lzma.h"), "LibLZMA");
+        assert_eq!(name("/usr/include/bzlib.h"), "BZip2");
+        assert_eq!(name("/usr/include/openssl/ssl.h"), "OpenSSL");
+        assert_eq!(
+            name("/usr/include/x86_64-linux-gnu/qt6/QtCore/qstring.h"),
+            "Qt6"
+        );
+        assert_eq!(name("/usr/include/eigen3/Eigen/Core"), "Eigen3");
+        assert_eq!(name("/usr/include/gtk-3.0/gtk/gtk.h"), "GTK3");
+        assert_eq!(name("/usr/include/nlohmann/json.hpp"), "nlohmann_json");
+        assert_eq!(name("/usr/include/google/protobuf/message.h"), "Protobuf");
+        assert_eq!(name("/usr/include/GL/gl.h"), "OpenGL");
+        assert_eq!(name("/usr/include/dlfcn.h"), "dl");
+        assert_eq!(name("/usr/include/uuid/uuid.h"), "uuid");
+        // Only what extends a name by a version or a suffix matches.
+        assert_eq!(name("/usr/include/glib-2.0/glib.h"), "glib-2.0");
+        assert_eq!(name("/usr/include/stdio.h"), "libc");
+        assert_eq!(name("/usr/include/c++/13/vector"), "std");
+
+        // A header the compiler did not find names a known library only.
+        let missing = |h: &str| missing_library(h, &known);
+        assert_eq!(missing("openssl/ssl.h"), Some("OpenSSL".to_string()));
+        assert_eq!(missing("sqlite3.h"), Some("SQLite3".to_string()));
+        assert_eq!(
+            missing("nlohmann/json.hpp"),
+            Some("nlohmann_json".to_string())
+        );
+        assert_eq!(
+            missing("google/protobuf/message.h"),
+            Some("Protobuf".to_string())
+        );
+        assert_eq!(missing("generated/version.h"), None);
+        assert_eq!(missing("ui_mainwindow.h"), None);
     }
 }

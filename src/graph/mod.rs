@@ -291,7 +291,7 @@ fn place_tags(node: &mut crate::scene::Node) {
     let mut placed: Vec<Tag> = Vec::new();
     let mut x = left;
     for (i, tag) in tags.iter().enumerate() {
-        let width = views::tag_width(&tag.label);
+        let width = views::tag_width(&tag.label, tag.include_only);
         if x + width <= right {
             placed.push(Tag {
                 rect: [x, top, x + width, bottom],
@@ -304,7 +304,7 @@ fn place_tags(node: &mut crate::scene::Node) {
         let mut hidden = tags.len() - i;
         loop {
             let label = format!("+{hidden}");
-            let width = views::tag_width(&label);
+            let width = views::tag_width(&label, false);
             let start = placed.last().map_or(left, |t| t.rect[2] + views::TAG_GAP);
             if start + width <= right || placed.is_empty() {
                 let rest: Vec<&str> = tags[tags.len() - hidden..]
@@ -314,6 +314,7 @@ fn place_tags(node: &mut crate::scene::Node) {
                 placed.push(Tag {
                     label,
                     kind: tags[tags.len() - hidden].kind,
+                    include_only: false,
                     tooltip: format!("also: {}", rest.join(", ")),
                     rect: [start, top, start + width, bottom],
                 });
@@ -670,7 +671,7 @@ mod tests {
         let threads = program
             .libraries
             .iter()
-            .position(|l| l == "Threads")
+            .position(|l| l.name == "Threads")
             .expect("Threads (find_package)");
         assert!(program.library_calls.iter().any(|c| c.library == threads
             && program.functions[c.caller].module == app
@@ -705,5 +706,173 @@ mod tests {
             .find(|n| n.key == "m:app")
             .expect("app box");
         assert!(app_box.tags.iter().any(|t| t.label == "std"));
+
+        // logging includes spdlog: called where its headers are installed,
+        // include-only where they are not.
+        let scene = compose(&program, &ViewRequest::Overview, &added);
+        let logging = scene
+            .nodes
+            .iter()
+            .find(|n| n.key == "m:logging")
+            .expect("logging box");
+        let spdlog = logging
+            .tags
+            .iter()
+            .find(|t| t.label == "spdlog")
+            .expect("spdlog tag on logging");
+        let called = program
+            .library_calls
+            .iter()
+            .any(|c| program.libraries[c.library].name == "spdlog");
+        assert_eq!(spdlog.include_only, !called);
+    }
+
+    /// Writes `files` (path, text) below `root`.
+    fn write_files(root: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("has a parent")).expect("writable");
+            std::fs::write(path, text).expect("writable");
+        }
+    }
+
+    #[test]
+    fn linked_and_included_libraries_are_listed_even_when_not_called() {
+        let base = std::env::temp_dir().join(format!("ruscal-test-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, deps) = (base.join("project"), base.join("deps"));
+        write_files(
+            &deps,
+            &[
+                (
+                    "gamma/gamma.h",
+                    "#pragma once\nstruct gamma_cfg { int level; };\nint gamma_run(int level);\n",
+                ),
+                (
+                    "delta.h",
+                    "#pragma once\n#define DELTA_OK 0\ntypedef int delta_t;\n",
+                ),
+            ],
+        );
+        write_files(
+            &root,
+            &[
+                (
+                    "CMakeLists.txt",
+                    "project(demo CXX)\nfind_package(Gamma REQUIRED)\n\
+                     add_library(demo_core STATIC core/core.cpp)\n\
+                     add_executable(demo a/a.cpp b/b.cpp)\n\
+                     target_link_libraries(demo PRIVATE demo_core Gamma::gamma delta\n\
+                         Acme::widgets unused_lib tools)\n",
+                ),
+                ("core/core.cpp", "int core_value() { return 1; }\n"),
+                // A target the build files define in a way not read: its
+                // name is a module's, so it is no library.
+                ("tools/tool.cpp", "int tool_value() { return 2; }\n"),
+                (
+                    "a/a.cpp",
+                    "#include <gamma/gamma.h>\nint a_run() { return gamma_run(1); }\n",
+                ),
+                (
+                    "b/b.cpp",
+                    "#include <gamma/gamma.h>\n#include <delta.h>\n#include <acme/widgets.hpp>\n\
+                     int b_level() { gamma_cfg cfg{DELTA_OK}; delta_t d = cfg.level; return d; }\n",
+                ),
+            ],
+        );
+        let settings = crate::analysis::Settings {
+            root: root.clone(),
+            compile_commands: None,
+            extra_args: vec!["-isystem".to_string(), deps.display().to_string()],
+            exclude: Vec::new(),
+        };
+        let program = crate::analysis::analyze_once(&settings).expect("analyses");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let names: Vec<&str> = program
+            .libraries
+            .iter()
+            .map(|l| l.name.as_str())
+            .filter(|n| !["std", "libc"].contains(n))
+            .collect();
+        assert_eq!(names, vec!["Acme", "Gamma", "delta", "unused_lib"]);
+        let gamma = program
+            .libraries
+            .iter()
+            .position(|l| l.name == "Gamma")
+            .expect("Gamma");
+        assert_eq!(program.libraries[gamma].linked_as, vec!["Gamma::gamma"]);
+        assert!(program.library_calls.iter().any(|c| c.library == gamma
+            && c.function == "gamma_run"
+            && program.modules[program.functions[c.caller].module].path == "a"));
+        let acme = program
+            .library_includes
+            .iter()
+            .find(|i| program.libraries[i.library].name == "Acme")
+            .expect("the include of a header not found");
+        assert!(!acme.found && acme.header == "acme/widgets.hpp");
+
+        // The overview: a calls Gamma; b only includes Gamma, delta and Acme.
+        let scene = compose(&program, &ViewRequest::Overview, &ViewOptions::default());
+        let tags = |key: &str| -> Vec<(String, bool)> {
+            let node = scene.nodes.iter().find(|n| n.key == key).expect(key);
+            node.tags
+                .iter()
+                .map(|t| (t.label.clone(), t.include_only))
+                .collect()
+        };
+        assert_eq!(tags("m:a"), vec![("Gamma".to_string(), false)]);
+        assert_eq!(
+            tags("m:b"),
+            vec![
+                ("Acme".to_string(), true),
+                ("Gamma".to_string(), true),
+                ("delta".to_string(), true),
+            ]
+        );
+        let b = scene.nodes.iter().find(|n| n.key == "m:b").expect("b");
+        let acme_tag = b.tags.iter().find(|t| t.label == "Acme").expect("Acme");
+        assert!(
+            acme_tag.tooltip.contains("not found"),
+            "{}",
+            acme_tag.tooltip
+        );
+        for tag in &b.tags {
+            let ([x, y], radius) = tag.mark().expect("an include-only tag has a mark");
+            assert!(x + radius <= b.center[0] + b.size[0] / 2.0);
+            assert!(y - radius >= b.center[1] - b.size[1] / 2.0);
+        }
+        let corner = |scene: &Scene, title: &str| -> String {
+            scene
+                .nodes
+                .iter()
+                .find(|n| n.key == format!("l:{title}") && n.in_corner())
+                .unwrap_or_else(|| panic!("{title} in the corner"))
+                .subtitle
+                .clone()
+        };
+        assert_eq!(corner(&scene, "Gamma"), "used by 1 module · 1 include only");
+        assert_eq!(corner(&scene, "delta"), "included by 1 module, no calls");
+        assert_eq!(corner(&scene, "unused_lib"), "linked, not used");
+        // Called first, then included, then only linked.
+        let order: Vec<&str> = scene
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Library)
+            .map(|n| n.title.as_str())
+            .collect();
+        assert_eq!(order, vec!["Gamma", "Acme", "delta", "unused_lib"]);
+
+        // A module view lists what the module includes, and nothing else.
+        let b_view = compose(
+            &program,
+            &ViewRequest::Module {
+                path: "b".into(),
+                focus: None,
+            },
+            &ViewOptions::default(),
+        );
+        assert_eq!(corner(&b_view, "Gamma"), "included, no calls");
+        assert!(!b_view.nodes.iter().any(|n| n.key == "l:unused_lib"));
     }
 }
