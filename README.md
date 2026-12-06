@@ -68,6 +68,22 @@ arrows. Select it and press Treat as utility, or start with
 with its name. External libraries, such as CMake packages and Rust crates,
 appear the same way. The View menu sets which library tags to show.
 
+The Libraries panel of the start view lists every library that
+`target_link_libraries` links, even one the code never uses, and every
+library whose headers a module includes. A module that includes a library
+but calls nothing in it carries a faint tag with a small "i" in its corner.
+A call counts even where the library's headers were not found, when it is
+written with the library's namespace, such as `spdlog::info(…)` or
+`cv::imread(…)`, or follows `using namespace cv;`. Naming a library function
+without calling it, as in a table of function pointers or a callback, counts
+as using the library. Libraries that vcpkg or `FetchContent` put inside the
+project, such as `vcpkg_installed/`, stay libraries, and when ruscal scans
+the directory it finds the headers vcpkg installed there.
+Each library box says how many modules call it and how many only include it,
+or that it is linked and not used. Libraries that are called come first, then
+those only included, then those only linked. A module's own view lists the
+libraries its files include.
+
 ![The C++ sample with util as a utility module](docs/utility.png)
 
 ### Export

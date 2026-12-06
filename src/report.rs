@@ -91,19 +91,34 @@ fn dependencies(program: &Program, out: &mut String) {
 }
 
 fn libraries(program: &Program, out: &mut String) {
-    let _ = writeln!(
-        out,
-        "LIBRARIES (module -> library: distinct library functions called)"
-    );
+    // Per module and library: the distinct functions called; none for a
+    // library the module only includes.
     let mut uses: BTreeMap<(String, &str), BTreeSet<&str>> = BTreeMap::new();
     for call in &program.library_calls {
         let module = program.functions[call.caller].module;
         let key = (
             program.modules[module].display_name().to_string(),
-            program.libraries[call.library].as_str(),
+            program.libraries[call.library].name.as_str(),
         );
         uses.entry(key).or_default().insert(call.function.as_str());
     }
+    for include in &program.library_includes {
+        let key = (
+            program.modules[include.module].display_name().to_string(),
+            program.libraries[include.library].name.as_str(),
+        );
+        uses.entry(key).or_default();
+    }
+    let include_only = uses.values().any(BTreeSet::is_empty);
+    let _ = writeln!(
+        out,
+        "LIBRARIES (module -> library: distinct library functions called{})",
+        if include_only {
+            ", i: included, nothing called"
+        } else {
+            ""
+        }
+    );
     let mut current = String::new();
     for ((module, library), functions) in uses {
         if module != current {
@@ -114,7 +129,30 @@ fn libraries(program: &Program, out: &mut String) {
             );
             current = module;
         }
-        let _ = write!(out, " {library} {}", functions.len());
+        if functions.is_empty() {
+            let _ = write!(out, " {library} i");
+        } else {
+            let _ = write!(out, " {library} {}", functions.len());
+        }
+    }
+    let unused: Vec<&str> = program
+        .libraries
+        .iter()
+        .enumerate()
+        .filter(|(i, library)| {
+            library.is_linked()
+                && !program.library_calls.iter().any(|c| c.library == *i)
+                && !program.library_includes.iter().any(|c| c.library == *i)
+        })
+        .map(|(_, library)| library.name.as_str())
+        .collect();
+    if !unused.is_empty() {
+        let _ = write!(
+            out,
+            "{}  linked, not used: {}",
+            if current.is_empty() { "" } else { "\n" },
+            unused.join(", ")
+        );
     }
     out.push_str("\n\n");
 }

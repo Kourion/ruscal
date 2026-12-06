@@ -652,6 +652,11 @@ impl Index {
         }
     }
 
+    /// Whether a project function has this name.
+    pub fn knows(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
     /// Indices of the candidates `written` can mean, from inside the function
     /// with qualified name `caller`, in a file with these aliases and
     /// using-directives.

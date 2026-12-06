@@ -17,13 +17,16 @@
 //! Utility modules and libraries (see `ViewOptions`) get no arrows in the
 //! overview and module views: every box that calls one carries a tag with
 //! its name, and they are listed as boxes of their own after all the others
-//! (`View::corner_from`), for the corner.
+//! (`View::corner_from`), for the corner. In the overview a module that
+//! includes a library's headers but calls nothing in it carries an
+//! include-only tag, and every library the build links is listed, used or
+//! not. A module view lists the libraries the module's files include.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::model::{
-    CallKind, FlowSource, FunctionId, FunctionKind, Location, ModuleId, Program, SlotId, SlotKind,
-    Visibility,
+    CallKind, FlowSource, FunctionId, FunctionKind, LibraryInclude, Location, ModuleId, Program,
+    SlotId, SlotKind, Visibility,
 };
 use crate::scene::{
     Crumb, Detail, Edge, EdgeStyle, LibraryTags, NavEntry, Node, NodeRole, Scene, SiteEntry,
@@ -231,14 +234,29 @@ struct TagDraft {
     calls: usize,
     /// Called functions (for the tooltip).
     functions: BTreeSet<String>,
+    /// The box's `#include`s of the library: (site, header, found).
+    includes: Vec<(String, String, bool)>,
 }
 
 /// A utility module or library used in the view, and by whom.
 #[derive(Default)]
-struct CornerDraft {
+struct CornerDraft<'p> {
     /// Calling boxes' titles → number of calls.
     users: BTreeMap<String, usize>,
     functions: BTreeSet<String>,
+    /// Titles of the boxes (or, in a module view, the module) whose files
+    /// include the library.
+    includers: BTreeSet<String>,
+    includes: Vec<&'p LibraryInclude>,
+}
+
+impl CornerDraft<'_> {
+    /// Includers that call nothing in the library.
+    fn include_only(&self) -> impl Iterator<Item = &String> {
+        self.includers
+            .iter()
+            .filter(|i| !self.users.contains_key(*i))
+    }
 }
 
 struct Builder<'p> {
@@ -252,8 +270,11 @@ struct Builder<'p> {
     node_ids: HashMap<String, usize>,
     edges: BTreeMap<(usize, usize), EdgeDraft>,
     tags: BTreeMap<usize, BTreeMap<(u8, String), TagDraft>>,
-    used_utilities: BTreeMap<ModuleId, CornerDraft>,
-    used_libraries: BTreeMap<usize, CornerDraft>,
+    used_utilities: BTreeMap<ModuleId, CornerDraft<'p>>,
+    used_libraries: BTreeMap<usize, CornerDraft<'p>>,
+    /// Whether includes belong to boxes (the overview's modules) rather
+    /// than to the module being viewed.
+    includes_by_box: bool,
 }
 
 impl<'p> Builder<'p> {
@@ -277,11 +298,12 @@ impl<'p> Builder<'p> {
             tags: BTreeMap::new(),
             used_utilities: BTreeMap::new(),
             used_libraries: BTreeMap::new(),
+            includes_by_box: false,
         }
     }
 
     fn shows_library(&self, library: usize) -> bool {
-        let name = self.program.libraries[library].as_str();
+        let name = self.program.libraries[library].name.as_str();
         match self.options.libraries {
             LibraryTags::None => false,
             LibraryTags::Added => !STANDARD_LIBRARIES.contains(&name),
@@ -310,24 +332,55 @@ impl<'p> Builder<'p> {
 
     /// `node` calls into library call `call`'s library.
     fn library_tag(&mut self, node: usize, call: usize) {
+        let user = self.nodes[node].title.clone();
+        self.library_use(Some(node), user, call);
+    }
+
+    /// `user` calls into library call `call`'s library; `node`, if any,
+    /// carries a tag for it. A utility module in the corner carries none.
+    fn library_use(&mut self, node: Option<usize>, user: String, call: usize) {
         let program = self.program;
         let call = &program.library_calls[call];
         if !self.shows_library(call.library) {
             return;
         }
-        let name = program.libraries[call.library].clone();
-        let draft = self
-            .tags
-            .entry(node)
-            .or_default()
-            .entry((1, name))
-            .or_default();
-        draft.calls += 1;
-        draft.functions.insert(call.function.clone());
-        let user = self.nodes[node].title.clone();
+        if let Some(node) = node {
+            let name = program.libraries[call.library].name.clone();
+            let draft = self
+                .tags
+                .entry(node)
+                .or_default()
+                .entry((1, name))
+                .or_default();
+            draft.calls += 1;
+            draft.functions.insert(call.function.clone());
+        }
         let corner = self.used_libraries.entry(call.library).or_default();
         *corner.users.entry(user).or_default() += 1;
         corner.functions.insert(call.function.clone());
+    }
+
+    /// `includer`'s files include library include `include`'s library;
+    /// `node`, if any, carries a tag for it.
+    fn library_include(&mut self, node: Option<usize>, includer: String, include: usize) {
+        let program = self.program;
+        let include = &program.library_includes[include];
+        if !self.shows_library(include.library) {
+            return;
+        }
+        if let Some(node) = node {
+            let name = program.libraries[include.library].name.clone();
+            self.tags
+                .entry(node)
+                .or_default()
+                .entry((1, name))
+                .or_default()
+                .includes
+                .push((include.site.short(), include.header.clone(), include.found));
+        }
+        let corner = self.used_libraries.entry(include.library).or_default();
+        corner.includers.insert(includer);
+        corner.includes.push(include);
     }
 
     /// Boxes for the utility modules and libraries the view uses.
@@ -360,67 +413,74 @@ impl<'p> Builder<'p> {
                 module: Some(path),
             });
         }
+        // Libraries called first, then those only included, then those only
+        // linked; by name within each group.
+        let mut libraries = Vec::new();
         for (&library, draft) in &self.used_libraries {
-            let title = program.libraries[library].clone();
-            let subtitle = format!("used by {}", plural(draft.users.len(), unit));
+            let title = program.libraries[library].name.clone();
+            let group = match (draft.users.is_empty(), draft.includers.is_empty()) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            };
+            let include_only = draft.include_only().count();
+            let subtitle = match (draft.users.len(), self.includes_by_box) {
+                (0, _) if draft.includers.is_empty() => "linked, not used".to_string(),
+                (0, true) => format!("included by {}, no calls", plural(include_only, "module")),
+                (0, false) => "included, no calls".to_string(),
+                (users, true) if include_only > 0 => format!(
+                    "used by {} · {include_only} include only",
+                    plural(users, unit)
+                ),
+                (users, _) => format!("used by {}", plural(users, unit)),
+            };
             let mut details = vec![Detail::heading("Library (external, not analysed)")];
-            details.extend(users_details(draft));
-            corner.push(Node {
-                key: format!("l:{title}"),
-                size: node_size(&title, &subtitle, 120.0, 46.0),
-                title,
-                subtitle,
-                badge: None,
-                role: NodeRole::Library,
-                center: [0.0; 2],
-                open: None,
-                source: None,
-                details,
-                tags: Vec::new(),
-                module: None,
-            });
+            details.extend(library_details(
+                program,
+                library,
+                draft,
+                self.includes_by_box,
+            ));
+            let order = (group, title.to_lowercase());
+            libraries.push((
+                order,
+                Node {
+                    key: format!("l:{title}"),
+                    size: node_size(&title, &subtitle, 120.0, 46.0),
+                    title,
+                    subtitle,
+                    badge: None,
+                    role: NodeRole::Library,
+                    center: [0.0; 2],
+                    open: None,
+                    source: None,
+                    details,
+                    tags: Vec::new(),
+                    module: None,
+                },
+            ));
         }
+        libraries.sort_by(|a, b| a.0.cmp(&b.0));
+        corner.extend(libraries.into_iter().map(|(_, node)| node));
         corner
     }
 
     fn finish(mut self, unit: &str) -> (Vec<Node>, Vec<Edge>, Vec<Placement>, usize) {
         for (node, tags) in std::mem::take(&mut self.tags) {
-            let widest = tags
-                .keys()
-                .map(|(_, label)| tag_width(label))
-                .fold(0.0, f32::max);
-            let wanted = tags
-                .keys()
-                .map(|(_, label)| tag_width(label) + TAG_GAP)
-                .sum::<f32>()
-                + 24.0;
+            let widths = tags
+                .iter()
+                .map(|((_, label), draft)| tag_width(label, draft.calls == 0));
+            let widest = widths.clone().fold(0.0, f32::max);
+            let wanted = widths.map(|w| w + TAG_GAP).sum::<f32>() + 24.0;
             // Tags widen a box a little; what still does not fit becomes "+N".
             let n = &mut self.nodes[node];
             n.size[0] = n.size[0].max(wanted.min(TAG_WIDTH_CAP)).max(widest + 24.0);
             n.tags = tags
                 .into_iter()
-                .map(|((kind, label), draft)| {
-                    let names: Vec<&str> =
-                        draft.functions.iter().take(6).map(String::as_str).collect();
-                    let more = draft.functions.len().saturating_sub(names.len());
-                    let list = if more > 0 {
-                        format!("{} and {more} more", names.join(", "))
-                    } else {
-                        names.join(", ")
-                    };
-                    let (kind, what) = if kind == 0 {
-                        (TagKind::Utility, "utility module")
-                    } else {
-                        (TagKind::Library, "library")
-                    };
-                    Tag {
-                        tooltip: format!("{what} {label}: {list}"),
-                        label,
-                        kind,
-                        rect: [0.0; 4],
-                    }
-                })
+                .map(|((kind, label), draft)| tag(kind, label, draft))
                 .collect();
+            // Include-only tags after the others, so "+N" hides them first.
+            n.tags.sort_by_key(|t| t.include_only);
         }
         let corner = self.corner_nodes(unit);
         let corner_from = self.nodes.len();
@@ -529,11 +589,27 @@ impl<'p> Builder<'p> {
             };
             self.edge(a, b, call_style(call.kind), Some(detail));
         }
+        self.includes_by_box = true;
         for (i, call) in program.library_calls.iter().enumerate() {
             let module = program.functions[call.caller].module;
-            if !self.utilities.contains(&module) {
+            if self.utilities.contains(&module) {
+                let user = program.modules[module].display_name().to_string();
+                self.library_use(None, user, i);
+            } else {
                 let node = self.module_node(module);
                 self.library_tag(node, i);
+            }
+        }
+        for (i, include) in program.library_includes.iter().enumerate() {
+            let includer = program.modules[include.module].display_name().to_string();
+            let node = (!self.utilities.contains(&include.module))
+                .then(|| self.module_node(include.module));
+            self.library_include(node, includer, i);
+        }
+        // Every library the build links, used or not.
+        for (library, l) in program.libraries.iter().enumerate() {
+            if l.is_linked() && self.shows_library(library) {
+                self.used_libraries.entry(library).or_default();
             }
         }
     }
@@ -648,6 +724,15 @@ impl<'p> Builder<'p> {
             let node = self.member_node(function);
             for &call in &self.index.library_calls_from[function] {
                 self.library_tag(node, call);
+            }
+        }
+        // The libraries the module's files include, for the corner.
+        if focus.is_none() {
+            let name = program.modules[module].display_name().to_string();
+            for (i, include) in program.library_includes.iter().enumerate() {
+                if include.module == module {
+                    self.library_include(None, name.clone(), i);
+                }
             }
         }
     }
@@ -1003,9 +1088,54 @@ pub const TAG_ROW: f32 = TAG_HEIGHT + 8.0;
 /// the widest one's size, so this keeps the graph compact).
 const TAG_WIDTH_CAP: f32 = 230.0;
 
-/// Width of a tag with this label (9 px monospace).
-pub fn tag_width(label: &str) -> f32 {
-    label.chars().count() as f32 * 5.6 + 12.0
+/// Width of a tag with this label (9 px monospace), with room for the mark
+/// of an include-only tag.
+pub fn tag_width(label: &str, include_only: bool) -> f32 {
+    let mark = if include_only { Tag::MARK_ROOM } else { 0.0 };
+    label.chars().count() as f32 * 5.6 + 12.0 + mark
+}
+
+/// The tag for one utility module (`kind` 0) or library (`kind` 1) on one
+/// box. A library the box includes but does not call gets an include-only
+/// tag, whose tooltip lists the includes instead of the functions called.
+fn tag(kind: u8, label: String, draft: TagDraft) -> Tag {
+    let include_only = draft.calls == 0 && !draft.includes.is_empty();
+    let (kind, what) = if kind == 0 {
+        (TagKind::Utility, "utility module")
+    } else {
+        (TagKind::Library, "library")
+    };
+    let tooltip = if include_only {
+        let sites: Vec<String> = draft
+            .includes
+            .iter()
+            .take(6)
+            .map(|(site, header, _)| format!("{site} {header}"))
+            .collect();
+        let missing = draft.includes.iter().any(|(_, _, found)| !found);
+        let why = if missing {
+            "included, but its header was not found, so calls into it are unknown"
+        } else {
+            "included, nothing in it called"
+        };
+        format!("{what} {label}, {why}: {}", sites.join(", "))
+    } else {
+        let names: Vec<&str> = draft.functions.iter().take(6).map(String::as_str).collect();
+        let more = draft.functions.len().saturating_sub(names.len());
+        let list = if more > 0 {
+            format!("{} and {more} more", names.join(", "))
+        } else {
+            names.join(", ")
+        };
+        format!("{what} {label}: {list}")
+    };
+    Tag {
+        tooltip,
+        label,
+        kind,
+        include_only,
+        rect: [0.0; 4],
+    }
 }
 
 fn plural(count: usize, word: &str) -> String {
@@ -1014,6 +1144,60 @@ fn plural(count: usize, word: &str) -> String {
     } else {
         format!("{count} {word}s")
     }
+}
+
+/// How the build links a library, who uses and includes it, and which of
+/// its functions they call. `includes_by_box`: the includers are boxes of
+/// the view (the overview's modules), so those that call nothing are listed.
+fn library_details(
+    program: &Program,
+    library: usize,
+    draft: &CornerDraft,
+    includes_by_box: bool,
+) -> Vec<Detail> {
+    let mut details = Vec::new();
+    let linked = &program.libraries[library].linked_as;
+    if !linked.is_empty() {
+        details.push(Detail::heading("Linked by the build as"));
+        details.extend(linked.iter().map(|name| Detail::line("", name)));
+    }
+    if !draft.users.is_empty() {
+        details.extend(users_details(draft));
+    }
+    let include_only: Vec<&String> = draft.include_only().collect();
+    if includes_by_box && !include_only.is_empty() {
+        details.push(Detail::heading(format!(
+            "Included without calls by ({})",
+            include_only.len()
+        )));
+        details.extend(include_only.iter().map(|user| Detail::line("", user)));
+    }
+    if !draft.includes.is_empty() {
+        details.push(Detail::heading(format!(
+            "Includes ({})",
+            draft.includes.len()
+        )));
+        for include in draft.includes.iter().take(MAX_DETAIL_LINES) {
+            let text = if include.found {
+                include.header.clone()
+            } else {
+                format!("{} (not found)", include.header)
+            };
+            details.push(Detail {
+                label: include.site.short(),
+                text,
+                source: Some(source(program, &include.site)),
+                ..Detail::default()
+            });
+        }
+    }
+    if draft.users.is_empty() && draft.includes.is_empty() {
+        details.push(Detail::line(
+            "",
+            "Nothing in the project includes or calls it.",
+        ));
+    }
+    details
 }
 
 /// Who uses a utility module or library, and which of its functions.
@@ -1193,7 +1377,7 @@ fn function_details(program: &Program, index: &Index, function: FunctionId) -> V
         for &call in library_calls.iter().take(MAX_DETAIL_LINES) {
             let call = &program.library_calls[call];
             details.push(Detail {
-                label: program.libraries[call.library].clone(),
+                label: program.libraries[call.library].name.clone(),
                 text: call.function.clone(),
                 source: Some(source(program, &call.site)),
                 ..Detail::default()
@@ -1246,6 +1430,26 @@ fn module_details(program: &Program, index: &Index, module: ModuleId) -> Vec<Det
             if other != module {
                 *uses.entry(other).or_default() += 1;
             }
+        }
+    }
+    let includes: Vec<&LibraryInclude> = program
+        .library_includes
+        .iter()
+        .filter(|i| i.module == module)
+        .filter(|i| !STANDARD_LIBRARIES.contains(&program.libraries[i.library].name.as_str()))
+        .collect();
+    if !includes.is_empty() {
+        details.push(Detail::heading(format!(
+            "Libraries included ({})",
+            includes.len()
+        )));
+        for include in includes.into_iter().take(MAX_DETAIL_LINES) {
+            details.push(Detail {
+                label: program.libraries[include.library].name.clone(),
+                text: include.header.clone(),
+                source: Some(source(program, &include.site)),
+                ..Detail::default()
+            });
         }
     }
     for (heading, peers) in [("Called from", used_by), ("Calls into", uses)] {
