@@ -18,15 +18,28 @@ rustup component add rust-src                                     # for Rust pro
 sudo apt install build-essential clang libclang-dev               # for C++ projects
 sudo apt install libgl1 libegl1 libxkbcommon-x11-0 libwayland-client0 \
                  libwayland-egl1 libx11-6 libxcursor1 libxrandr2 libxi6
-cargo build --release
+./install.sh
 ```
 
-The first build takes a few minutes.
+`install.sh` builds ruscal and copies it to `~/.local/bin/ruscal`. If that
+directory is not on your `PATH`, the script adds it in your shell's profile
+(`~/.bashrc`, `~/.zshrc`, fish's `config.fish` or `~/.profile`). Open a new
+terminal, and `ruscal` works from any directory. The first build takes a few
+minutes. Run `./install.sh` again after pulling changes.
+
+| Option | Effect |
+|---|---|
+| `--bin-dir DIR` | install to `DIR` instead |
+| `--no-path` | leave the shell profile alone |
+| `--uninstall` | remove the installed binary |
+
+Without the script, `cargo build --release` builds
+`./target/release/ruscal`.
 
 ## Use
 
 ```bash
-./target/release/ruscal path/to/project
+ruscal path/to/project
 ```
 
 ruscal reads `compile_commands.json` for C++ when the project has one, and
