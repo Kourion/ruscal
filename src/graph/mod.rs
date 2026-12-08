@@ -408,6 +408,7 @@ mod tests {
             compile_commands: None,
             extra_args: Vec::new(),
             exclude: Vec::new(),
+            languages: Vec::new(),
         };
         crate::analysis::analyze_once(&settings).expect("the sample analyses")
     }
@@ -785,6 +786,7 @@ mod tests {
             compile_commands: None,
             extra_args: vec!["-isystem".to_string(), deps.display().to_string()],
             exclude: Vec::new(),
+            languages: Vec::new(),
         };
         let program = crate::analysis::analyze_once(&settings).expect("analyses");
         let _ = std::fs::remove_dir_all(&base);
@@ -874,5 +876,75 @@ mod tests {
         );
         assert_eq!(corner(&b_view, "Gamma"), "included, no calls");
         assert!(!b_view.nodes.iter().any(|n| n.key == "l:unused_lib"));
+    }
+
+    #[test]
+    fn python_libraries_read_imported_and_declared() {
+        let program = sample("pantry");
+        let scene = compose(&program, &ViewRequest::Overview, &ViewOptions::default());
+        assert!(scene.imports);
+        let corner = |scene: &Scene, title: &str| -> String {
+            scene
+                .nodes
+                .iter()
+                .find(|n| n.key == format!("l:{title}") && n.in_corner())
+                .unwrap_or_else(|| panic!("{title} in the corner"))
+                .subtitle
+                .clone()
+        };
+        assert_eq!(corner(&scene, "requests"), "used by 1 module");
+        assert_eq!(corner(&scene, "PyYAML"), "imported by 1 module, no calls");
+        assert_eq!(corner(&scene, "httpx"), "declared, not used");
+        let kitchen = scene
+            .nodes
+            .iter()
+            .find(|n| n.key == "m:pantry/kitchen")
+            .expect("the kitchen package");
+        let yaml = kitchen
+            .tags
+            .iter()
+            .find(|t| t.label == "PyYAML")
+            .expect("a PyYAML tag");
+        assert!(yaml.include_only);
+        assert!(
+            yaml.tooltip.contains("imported, nothing in it called"),
+            "{}",
+            yaml.tooltip
+        );
+        let pyyaml = scene
+            .nodes
+            .iter()
+            .find(|n| n.key == "l:PyYAML")
+            .expect("PyYAML");
+        let text: Vec<String> = pyyaml
+            .details
+            .iter()
+            .map(|d| format!("{} {}", d.label, d.text))
+            .collect();
+        assert!(
+            text.iter()
+                .any(|t| t.contains("Declared by the project as")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("pyproject.toml: PyYAML>=6")),
+            "{text:?}"
+        );
+
+        // A module view names its functions with dots and its module code.
+        let view = compose(
+            &program,
+            &ViewRequest::Module {
+                path: "pantry/kitchen".into(),
+                focus: None,
+            },
+            &ViewOptions::default(),
+        );
+        assert_eq!(corner(&view, "PyYAML"), "imported, no calls");
+        assert!(
+            view.nodes.iter().any(|n| n.title == "Stove.heat"),
+            "{:?}",
+            view.nodes.iter().map(|n| &n.title).collect::<Vec<_>>()
+        );
     }
 }

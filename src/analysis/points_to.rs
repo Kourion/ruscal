@@ -11,6 +11,12 @@
 //! dispatch's result node. This is how an indirect call learns its targets
 //! and, at the same time, passes callbacks on to them.
 //!
+//! A [`Problem::limit`] bounds how many values a node may hold. A node that
+//! would hold more holds "too many to say": it is left empty, and so is
+//! every node it flows into, and a dispatch through it has no targets. No
+//! node then holds more than `limit` values, which bounds the work by the
+//! number of edges times the limit.
+//!
 //! The module knows nothing about C++; nodes and values are plain indices.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -50,6 +56,8 @@ pub struct Problem {
     pub returns: HashMap<Value, Node>,
     /// Extra targets implied by a target (used when `Dispatch::expand`).
     pub expansions: HashMap<Value, Vec<Value>>,
+    /// At most this many values per node; `None` for no limit.
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,8 +68,12 @@ pub struct Solution {
     pub edges: Vec<(Node, Node)>,
     /// Seeds added by dispatches (constant arguments reaching parameters).
     pub dispatch_seeds: Vec<(Node, Value)>,
-    /// Targets per dispatch, in the order of `Problem::dispatches`.
+    /// Targets per dispatch, in the order of `Problem::dispatches`. A
+    /// dispatch through a saturated node has none.
     pub targets: Vec<BTreeSet<Value>>,
+    /// Nodes that would hold more than [`Problem::limit`] values, and those
+    /// they flow into. Their `values` are empty.
+    pub saturated: Vec<bool>,
 }
 
 pub fn solve(problem: &Problem) -> Solution {
@@ -79,6 +91,7 @@ struct Solver<'p> {
     handled: HashSet<(usize, Value)>,
     targets: Vec<BTreeSet<Value>>,
     pending: VecDeque<(Node, Value)>,
+    saturated: Vec<bool>,
 }
 
 impl<'p> Solver<'p> {
@@ -101,6 +114,7 @@ impl<'p> Solver<'p> {
             handled: HashSet::new(),
             targets: vec![BTreeSet::new(); problem.dispatches.len()],
             pending: VecDeque::new(),
+            saturated: vec![false; problem.node_count],
         }
     }
 
@@ -112,6 +126,9 @@ impl<'p> Solver<'p> {
             self.add_value(node, value);
         }
         while let Some((node, value)) = self.pending.pop_front() {
+            if self.saturated[node] {
+                continue;
+            }
             for next in self.successors[node].clone() {
                 self.add_value(next, value);
             }
@@ -121,17 +138,45 @@ impl<'p> Solver<'p> {
                 }
             }
         }
+        for (index, dispatch) in self.problem.dispatches.iter().enumerate() {
+            if self.saturated.get(dispatch.trigger) == Some(&true) {
+                self.targets[index].clear();
+            }
+        }
         Solution {
             values: self.values,
             edges: self.edges,
             dispatch_seeds: self.dispatch_seeds,
             targets: self.targets,
+            saturated: self.saturated,
         }
     }
 
     fn add_value(&mut self, node: Node, value: Value) {
-        if node < self.values.len() && self.values[node].insert(value) {
+        if node >= self.values.len() || self.saturated[node] || !self.values[node].insert(value) {
+            return;
+        }
+        if self
+            .problem
+            .limit
+            .is_some_and(|limit| self.values[node].len() > limit)
+        {
+            self.saturate(node);
+        } else {
             self.pending.push_back((node, value));
+        }
+    }
+
+    /// `node` and everything it flows into hold too many values to say.
+    fn saturate(&mut self, node: Node) {
+        let mut stack = vec![node];
+        while let Some(n) = stack.pop() {
+            if self.saturated[n] {
+                continue;
+            }
+            self.saturated[n] = true;
+            self.values[n] = BTreeSet::new();
+            stack.extend(self.successors[n].iter().copied());
         }
     }
 
@@ -145,6 +190,10 @@ impl<'p> Solver<'p> {
         }
         self.successors[from].push(to);
         self.edges.push((from, to));
+        if self.saturated[from] {
+            self.saturate(to);
+            return;
+        }
         for value in self.values[from].clone() {
             self.add_value(to, value);
         }
@@ -248,6 +297,59 @@ mod tests {
         let solution = solve(&problem);
         assert_eq!(solution.targets[0], BTreeSet::from([1, 2]));
         assert!(solution.values[3].contains(&5));
+    }
+
+    #[test]
+    fn a_limit_saturates_the_node_and_what_it_flows_into() {
+        // 0 gets three values, more than the limit of two; 0 flows into 1,
+        // and 1 into 2, which also has a value of its own. 3 stays apart.
+        let mut problem = Problem {
+            node_count: 5,
+            seeds: vec![(0, 1), (0, 2), (0, 3), (2, 7), (3, 8), (4, 1)],
+            edges: vec![(0, 1), (1, 2)],
+            limit: Some(2),
+            ..Problem::default()
+        };
+        problem.dispatches.push(Dispatch {
+            trigger: 2,
+            arguments: vec![vec![Operand::Node(3)]],
+            result: None,
+            expand: false,
+        });
+        problem.parameters.insert((7, 0), 4);
+        let solution = solve(&problem);
+        assert_eq!(solution.saturated, vec![true, true, true, false, false]);
+        assert!(solution.values[..3].iter().all(BTreeSet::is_empty));
+        assert_eq!(solution.values[3], BTreeSet::from([8]));
+        assert!(
+            solution.targets[0].is_empty(),
+            "a call through a saturated node has no targets"
+        );
+        // The same, whatever the order of the seeds.
+        let mut reversed = problem.clone();
+        reversed.seeds.reverse();
+        assert_eq!(solve(&reversed).saturated, solution.saturated);
+    }
+
+    #[test]
+    fn an_edge_from_a_saturated_node_saturates_its_target() {
+        // The dispatch adds the edge 0 → 3 (return of 5) after 0 saturated.
+        let mut problem = Problem {
+            node_count: 4,
+            seeds: vec![(1, 5), (0, 1), (0, 2), (0, 3)],
+            limit: Some(2),
+            ..Problem::default()
+        };
+        problem.returns.insert(5, 0);
+        problem.dispatches.push(Dispatch {
+            trigger: 1,
+            arguments: vec![],
+            result: Some(3),
+            expand: false,
+        });
+        let solution = solve(&problem);
+        assert!(solution.saturated[0] && solution.saturated[3]);
+        assert_eq!(solution.targets[0], BTreeSet::from([5]));
     }
 
     #[test]

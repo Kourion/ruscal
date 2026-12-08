@@ -2,7 +2,7 @@
 name = "ruscal"
 version = "0.1.0"
 edition = "2024"
-description = "Static call-graph explorer for C++20 and Rust projects, organised by modules, with function-pointer tracking"
+description = "Static call-graph explorer for C++20, Rust and Python projects, organised by modules, with function-pointer tracking"
 license-file = "LICENSE"
 # All rights reserved: never publish to crates.io.
 publish = false
@@ -18,6 +18,9 @@ resvg = "0.50"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shlex = "2"
+toml = "1"
+tree-sitter = "0.27"
+tree-sitter-python = "0.25"
 ra_ap_load-cargo = "0.0.349"
 ra_ap_project_model = "0.0.349"
 ra_ap_hir = "0.0.349"

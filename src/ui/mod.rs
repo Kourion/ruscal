@@ -43,6 +43,19 @@ pub struct Settings {
     pub options: ViewOptions,
     pub open_source: Option<SourceOpener>,
     pub export: Exporter,
+    /// Asked in a popup as soon as the window opens.
+    pub question: Option<Question>,
+}
+
+/// A question the window asks before anything else, such as which of the
+/// project's languages to analyse.
+pub struct Question {
+    pub title: String,
+    pub text: String,
+    /// One button each.
+    pub options: Vec<String>,
+    /// Called once, with the index of the option chosen.
+    pub answer: Box<dyn FnOnce(usize)>,
 }
 
 /// How long a notice stays in the top bar.
@@ -87,6 +100,7 @@ struct App {
     log_open: bool,
     export: Exporter,
     notice: Option<(shell::Notice, Instant)>,
+    question: Option<Question>,
 }
 
 impl App {
@@ -97,6 +111,7 @@ impl App {
             options: settings.options,
             open_source: settings.open_source,
             export: settings.export,
+            question: settings.question,
             notice: None,
             scene: Arc::new(Scene::default()),
             selection: None,
@@ -200,6 +215,39 @@ impl App {
     }
 }
 
+impl App {
+    /// Shows the open question until one of its options is chosen.
+    fn ask(&mut self, ctx: &egui::Context) {
+        let Some(question) = &self.question else {
+            return;
+        };
+        let mut chosen = None;
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18));
+        egui::Modal::new(egui::Id::unique("question"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading(&question.title);
+                ui.add_space(6.0);
+                ui.label(&question.text);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    for (index, option) in question.options.iter().enumerate() {
+                        if ui.button(option).clicked() {
+                            chosen = Some(index);
+                        }
+                    }
+                });
+            });
+        if let Some(index) = chosen
+            && let Some(question) = self.question.take()
+        {
+            info!("chose {}", question.options[index]);
+            (question.answer)(index);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(scene) = self.scenes.try_recv() {
@@ -276,11 +324,90 @@ impl eframe::App for App {
         for intent in intents {
             self.apply(intent, &ctx);
         }
+        self.ask(&ctx);
         // Keeps the "updated … ago" text and the spinner moving.
         ctx.request_repaint_after(Duration::from_millis(if scene.status.busy {
             100
         } else {
             1000
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Where the text `wanted` is drawn, at its centre.
+    fn find_text(shapes: &[egui::Shape], wanted: &str) -> Option<egui::Pos2> {
+        shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => {
+                Some(text.pos + text.galley.rect.center().to_vec2())
+            }
+            egui::Shape::Vec(inner) => find_text(inner, wanted),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_question_is_answered_with_the_option_clicked() {
+        let chosen = Rc::new(Cell::new(None));
+        let answer = chosen.clone();
+        let (_scene_sender, scenes) = crossbeam_channel::unbounded();
+        let (requests, _request_receiver) = crossbeam_channel::unbounded();
+        let mut app = App::new(
+            Settings {
+                window_title: String::new(),
+                options: ViewOptions::default(),
+                open_source: None,
+                export: Box::new(|_, _| Err(String::new())),
+                question: Some(Question {
+                    title: "Which part should ruscal analyse?".to_string(),
+                    text: "The folder holds a Rust and Python project.".to_string(),
+                    options: vec!["Rust".to_string(), "Python".to_string()],
+                    answer: Box::new(move |index| answer.set(Some(index))),
+                }),
+            },
+            scenes,
+            requests,
+        );
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_pass(input, |ctx| app.ask(ctx));
+            let shapes: Vec<egui::Shape> = output.shapes.into_iter().map(|c| c.shape).collect();
+            shapes
+        };
+        let mut shapes = Vec::new();
+        for _ in 0..5 {
+            shapes = frame(&mut app, Vec::new());
+        }
+        assert!(find_text(&shapes, "Which part should ruscal analyse?").is_some());
+        let python = find_text(&shapes, "Python").expect("a Python button");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: python,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(python)]);
+        frame(&mut app, vec![click(true)]);
+        frame(&mut app, vec![click(false)]);
+        assert_eq!(chosen.get(), Some(1));
+        assert!(app.question.is_none(), "asked once");
+        let shapes = frame(&mut app, Vec::new());
+        assert!(find_text(&shapes, "Python").is_none(), "the popup is gone");
     }
 }

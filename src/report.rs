@@ -1,9 +1,9 @@
 //! Renders a `model::Program` as a plain-text report (used by `--report`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
-use crate::model::{CallKind, FlowSource, FunctionId, Program, Visibility};
+use crate::model::{Call, CallKind, FlowSource, FunctionId, Language, Program, Visibility};
 
 pub fn render(program: &Program) -> String {
     let mut out = String::new();
@@ -25,6 +25,13 @@ pub fn render(program: &Program) -> String {
         program.indirect_sites.len(),
         program.stats.unresolved_calls
     );
+    if program.stats.saturated_slots > 0 {
+        let _ = writeln!(
+            out,
+            "  {} slots could hold too many functions to follow; calls through them have no targets\n",
+            program.stats.saturated_slots
+        );
+    }
     modules(program, &mut out);
     dependencies(program, &mut out);
     libraries(program, &mut out);
@@ -110,13 +117,14 @@ fn libraries(program: &Program, out: &mut String) {
         uses.entry(key).or_default();
     }
     let include_only = uses.values().any(BTreeSet::is_empty);
+    let imports = program.languages.contains(&Language::Python);
     let _ = writeln!(
         out,
         "LIBRARIES (module -> library: distinct library functions called{})",
-        if include_only {
-            ", i: included, nothing called"
-        } else {
-            ""
+        match (include_only, imports) {
+            (false, _) => "",
+            (true, false) => ", i: included, nothing called",
+            (true, true) => ", i: imported, nothing called",
         }
     );
     let mut current = String::new();
@@ -149,8 +157,9 @@ fn libraries(program: &Program, out: &mut String) {
     if !unused.is_empty() {
         let _ = write!(
             out,
-            "{}  linked, not used: {}",
+            "{}  {}, not used: {}",
             if current.is_empty() { "" } else { "\n" },
+            if imports { "declared" } else { "linked" },
             unused.join(", ")
         );
     }
@@ -159,6 +168,7 @@ fn libraries(program: &Program, out: &mut String) {
 
 fn indirect_sites(program: &Program, out: &mut String) {
     let _ = writeln!(out, "INDIRECT CALL SITES");
+    let taken = taken_at(program);
     for site in &program.indirect_sites {
         let _ = writeln!(
             out,
@@ -176,7 +186,7 @@ fn indirect_sites(program: &Program, out: &mut String) {
                 out,
                 "      -> {:<40} {}",
                 program.functions[target].qualified,
-                taken_at(program, target)
+                taken.get(&target).map(String::as_str).unwrap_or_default()
             );
         }
     }
@@ -185,14 +195,18 @@ fn indirect_sites(program: &Program, out: &mut String) {
 
 fn functions(program: &Program, out: &mut String) {
     let _ = writeln!(out, "FUNCTIONS BY MODULE (+ public, - internal)");
+    let mut by_module: Vec<Vec<FunctionId>> = vec![Vec::new(); program.modules.len()];
+    for (id, function) in program.functions.iter().enumerate() {
+        by_module[function.module].push(id);
+    }
+    let mut calls_from: Vec<Vec<&Call>> = vec![Vec::new(); program.functions.len()];
+    for call in &program.calls {
+        calls_from[call.caller].push(call);
+    }
     for (module_id, module) in program.modules.iter().enumerate() {
         let _ = writeln!(out, "  [{}]", module.display_name());
-        for (id, function) in program
-            .functions
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.module == module_id)
-        {
+        for &id in &by_module[module_id] {
+            let function = &program.functions[id];
             let mark = if function.visibility == Visibility::Public {
                 '+'
             } else {
@@ -204,7 +218,7 @@ fn functions(program: &Program, out: &mut String) {
                 function.qualified,
                 function.location.short()
             );
-            for call in program.calls.iter().filter(|c| c.caller == id) {
+            for call in &calls_from[id] {
                 let callee = &program.functions[call.callee];
                 let elsewhere = if callee.module != module_id {
                     format!("  [{}]", program.modules[callee.module].display_name())
@@ -223,19 +237,20 @@ fn functions(program: &Program, out: &mut String) {
     out.push('\n');
 }
 
-/// Where a function's address is taken, for the indirect-site listing.
-fn taken_at(program: &Program, function: FunctionId) -> String {
-    let mut sites: Vec<String> = program
-        .flows
-        .iter()
-        .filter(|f| f.from == FlowSource::Function(function))
-        .filter_map(|f| f.site.as_ref().map(|s| s.short()))
-        .collect();
-    sites.sort();
-    sites.dedup();
-    if sites.is_empty() {
-        String::new()
-    } else {
-        format!("(taken at {})", sites.join(", "))
+/// Where each function's address is taken, for the indirect-site listing.
+fn taken_at(program: &Program) -> HashMap<FunctionId, String> {
+    let mut sites: HashMap<FunctionId, Vec<String>> = HashMap::new();
+    for flow in &program.flows {
+        if let (FlowSource::Function(function), Some(site)) = (flow.from, &flow.site) {
+            sites.entry(function).or_default().push(site.short());
+        }
     }
+    sites
+        .into_iter()
+        .map(|(function, mut sites)| {
+            sites.sort();
+            sites.dedup();
+            (function, format!("(taken at {})", sites.join(", ")))
+        })
+        .collect()
 }

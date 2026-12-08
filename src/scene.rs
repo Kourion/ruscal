@@ -64,7 +64,8 @@ pub struct ViewOptions {
 pub enum LibraryTags {
     None,
     /// Libraries the project adds: CMake packages, include directories,
-    /// Rust crates. Not the language's own `std` and `libc`.
+    /// Rust crates, Python packages. Not the language's own `std` (Python's
+    /// standard library and built-ins too) and `libc`.
     #[default]
     Added,
     /// Also `std` and `libc`.
@@ -127,7 +128,8 @@ pub enum TagKind {
 pub struct Tag {
     pub label: String,
     pub kind: TagKind,
-    /// The box includes the library's headers but calls nothing in it. Such
+    /// The box includes the library's headers (imports its modules) but
+    /// calls nothing in it. Such
     /// a tag carries a small "i" in its top right corner.
     pub include_only: bool,
     /// What the tag stands for, for the tooltip.
@@ -382,4 +384,7 @@ pub struct Scene {
     pub sites: Vec<SiteEntry>,
     pub status: Status,
     pub diagnostics: Vec<String>,
+    /// Files import libraries (Python) rather than include them: the
+    /// legend's words.
+    pub imports: bool,
 }

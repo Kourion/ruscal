@@ -1,15 +1,18 @@
-//! The analysis contract: everything the analyzer knows about a C++ program,
-//! as plain data.
+//! The analysis contract: everything the analyzer knows about a C++, Rust or
+//! Python program, as plain data.
 //!
 //! The analysis produces a [`Program`]; the graph views consume it. Nothing
 //! here has behaviour beyond small lookups. Entities refer to each other by
 //! index (`FunctionId`, `ModuleId`, `SlotId`) into the vectors of `Program`.
 //!
 //! Vocabulary
-//! - **Module**: a directory of the project that contains source files.
+//! - **Module**: a directory of the project that contains source files (C++),
+//!   a Rust module, or a Python package (a directory with `__init__.py`).
 //!   Functions belong to the module of the file that defines them.
 //! - **Public interface**: functions declared in a header with external
-//!   linkage (and public access, for methods). Everything else is internal.
+//!   linkage (and public access, for methods); for Rust, visible outside their
+//!   module; for Python, exported by their package. Everything else is
+//!   internal.
 //! - **Slot**: a place that can hold a function value: a variable, a
 //!   parameter, a struct field, a function's return value, or an indirect
 //!   call site. The analysis tracks which functions may reach each slot.
@@ -37,24 +40,66 @@ impl Location {
     }
 }
 
+/// A language ruscal analyses. C++ and Rust can be analysed together; Python
+/// is analysed on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Language {
+    Cpp,
+    Rust,
+    Python,
+}
+
+impl Language {
+    pub fn label(self) -> &'static str {
+        match self {
+            Language::Cpp => "C++",
+            Language::Rust => "Rust",
+            Language::Python => "Python",
+        }
+    }
+
+    /// `cpp` (or `c++`, `cxx`), `rust` (or `rs`), `python` (or `py`).
+    pub fn parse(text: &str) -> Option<Language> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "cpp" | "c++" | "cxx" => Some(Language::Cpp),
+            "rust" | "rs" => Some(Language::Rust),
+            "python" | "py" => Some(Language::Python),
+            _ => None,
+        }
+    }
+
+    /// `C++`, `C++ and Rust`.
+    pub fn list(languages: &[Language]) -> String {
+        let labels: Vec<&str> = languages.iter().map(|l| l.label()).collect();
+        match labels.split_last() {
+            None => String::new(),
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     /// Increases with every re-analysis.
     pub generation: u64,
     /// Absolute project root; `Location::file` is relative to it.
     pub root: PathBuf,
+    /// The languages analysed, sorted.
+    pub languages: Vec<Language>,
     pub modules: Vec<Module>,
     pub functions: Vec<Function>,
     pub calls: Vec<Call>,
     pub slots: Vec<Slot>,
     pub flows: Vec<Flow>,
     pub indirect_sites: Vec<IndirectSite>,
-    /// Libraries the project links, includes or calls into, sorted by name
-    /// (`std`, `libc`, a CMake package, a Rust crate).
+    /// Libraries the project links, declares, includes, imports or calls
+    /// into, sorted by name (`std`, `libc`, a CMake package, a Rust crate, a
+    /// Python distribution).
     pub libraries: Vec<Library>,
     pub library_calls: Vec<LibraryCall>,
-    /// Where project files include a library's header: one per file and
-    /// library.
+    /// Where project files include a library's header (C++) or import one
+    /// of its modules (Python): one per file and library.
     pub library_includes: Vec<LibraryInclude>,
     pub diagnostics: Vec<Diagnostic>,
     pub stats: Stats,
@@ -64,8 +109,10 @@ pub struct Program {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Library {
     pub name: String,
-    /// How the build files link it (`OpenSSL::SSL`, `OpenSSL::Crypto`).
-    /// Empty when they do not, as for `std` or a Rust crate.
+    /// How the build files link it (`OpenSSL::SSL`, `OpenSSL::Crypto`), or
+    /// how a Python project's dependency files declare it
+    /// (`pyproject.toml: requests>=2.31`). Empty when they do not, as for
+    /// `std` or a Rust crate.
     pub linked_as: Vec<String>,
 }
 
@@ -75,16 +122,18 @@ impl Library {
     }
 }
 
-/// A project file includes a library's header.
+/// A project file includes a library's header, or imports a module of a
+/// Python library.
 #[derive(Debug, Clone)]
 pub struct LibraryInclude {
     /// Index into [`Program::libraries`].
     pub library: usize,
     /// The module of the including file.
     pub module: ModuleId,
-    /// The `#include` directive.
+    /// The `#include` directive or `import` statement.
     pub site: Location,
-    /// The header as written: `openssl/ssl.h`.
+    /// The header as written: `openssl/ssl.h`; for Python the module
+    /// imported: `numpy.linalg`.
     pub header: String,
     /// Whether the compiler found the header. When it did not, calls into
     /// the library are unknown.
@@ -176,8 +225,9 @@ pub enum CallKind {
     /// Through a callable object: `std::function`, a template parameter,
     /// `std::invoke`.
     Callable,
-    /// Template-dependent call resolved by name to an overload set, or a
-    /// Rust call through a generic parameter: any implementation.
+    /// Template-dependent call resolved by name to an overload set, a Rust
+    /// call through a generic parameter, or a Python method call on an object
+    /// of unknown type: any implementation.
     Dependent,
     /// Found only by name in the source text: in code the compiler could not
     /// resolve (a header not found, an inactive `#if` block, a macro).
@@ -293,6 +343,10 @@ pub struct Stats {
     pub unresolved_calls: usize,
     /// Call edges found only by name in the source text.
     pub by_name_calls: usize,
+    /// Slots that could hold more functions than the analysis follows
+    /// (Python): they are shown empty, and calls through them have no
+    /// targets.
+    pub saturated_slots: usize,
 }
 
 impl Program {

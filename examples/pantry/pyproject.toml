@@ -1,0 +1,16 @@
+[project]
+name = "pantry"
+version = "0.1.0"
+description = "A small Python sample for ruscal: packages, virtual calls, callbacks."
+requires-python = ">=3.11"
+dependencies = ["requests>=2.31", "PyYAML>=6"]
+
+[project.optional-dependencies]
+pretty = ["rich>=13"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

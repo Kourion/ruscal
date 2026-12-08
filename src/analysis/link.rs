@@ -106,6 +106,7 @@ pub fn prepare(root: &Path, units: &[&TuFacts], build: &[BuildLibrary]) -> Linke
         }
     }
     builder.finish_problem();
+    builder.problem.limit = units.iter().filter_map(|u| u.value_limit).min();
     let (mut library_calls, promoted) = library_calls(units, &builder.function_ids);
     builder.calls.extend(promoted);
     let (by_name, library_calls_by_name) = builder.calls_by_name(root, units, build);
@@ -139,6 +140,7 @@ pub fn prepare(root: &Path, units: &[&TuFacts], build: &[BuildLibrary]) -> Linke
         parse_seconds: units.iter().map(|u| u.parse_seconds).sum(),
         unresolved_calls: units.iter().map(|u| u.unresolved_calls).sum(),
         by_name_calls: 0,
+        saturated_slots: 0,
     };
     Linked {
         problem: builder.problem,
@@ -269,12 +271,14 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
     let mut seen = HashSet::new();
     calls.retain(|c| seen.insert((c.caller, c.callee, c.kind, c.site.clone())));
     stats.by_name_calls = calls.len().saturating_sub(before);
+    stats.saturated_slots = solution.saturated.iter().filter(|&&s| s).count();
     calls.sort_by(|a, b| (a.caller, a.callee, &a.site).cmp(&(b.caller, b.callee, &b.site)));
     indirect_sites.sort_by(|a, b| a.site.cmp(&b.site));
 
     Program {
         generation,
         root: root.to_path_buf(),
+        languages: Vec::new(),
         modules,
         functions,
         calls,

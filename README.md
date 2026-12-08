@@ -1,8 +1,8 @@
 # ruscal
 
-ruscal draws the call graph of a C++20 or Rust project. It groups functions by
-module, follows calls through function pointers and closures, updates while
-you edit, and exports any view to draw.io.
+ruscal draws the call graph of a C++20, Rust or Python project. It groups
+functions by module, follows calls through function pointers and closures,
+updates while you edit, and exports any view to draw.io.
 
 | Modules | One module | Function pointers |
 |---|---|---|
@@ -34,7 +34,7 @@ minutes. Run `./install.sh` again after pulling changes.
 | `--uninstall` | remove the installed binary |
 
 Without the script, `cargo build --release` builds
-`./target/release/ruscal`.
+`./target/release/ruscal`. Python projects need no clang.
 
 ## Use
 
@@ -42,17 +42,19 @@ Without the script, `cargo build --release` builds
 ruscal path/to/project
 ```
 
-ruscal reads `compile_commands.json` for C++ when the project has one, and
-`Cargo.toml` for Rust. C++ sources can end in `.cpp`, `.cc` or `.cxx`, and
+ruscal reads `compile_commands.json` for C++ when the project has one,
+`Cargo.toml` for Rust, and the `.py` files for Python. C++ sources can end in `.cpp`, `.cc` or `.cxx`, and
 headers in `.h`, `.hpp` or `.hh`. A C++ module is a directory. ruscal also
 understands split layouts, where public headers sit in `include/<module>` and
 sources in `src/<module>`, at the root or inside a component such as
 `googletest/`. Try the C++
 sample in `examples/hearth`, the same program in the split layout in
-`examples/hearth-split`, or the Rust sample in `examples/kiln`.
+`examples/hearth-split`, the Rust sample in `examples/kiln`, or the Python
+sample in `examples/pantry`.
 
-- The start view shows one box per module. A module is a directory in C++ and
-  a Rust module in Rust.
+- The start view shows one box per module. A module is a directory in C++, a
+  Rust module in Rust, and a package, a folder with an `__init__.py`, in
+  Python.
 - Double-click a module to see its functions and what they call.
 - Double-click a function to keep only what it reaches.
 - Function pointers, in the top bar, shows where function values flow. Pick a
@@ -111,6 +113,7 @@ open in draw.io as editable diagrams.
 | `--open VIEW` | start in `modules`, `module:<path>` or `pointers` |
 | `--utility MODULE` | show this module as tags, repeatable |
 | `--libraries none\|added\|all` | which library tags to show, `added` by default |
+| `--language LANG` | analyse `cpp`, `rust` or `python`, repeatable |
 | `--report` | print the call graph as text and exit |
 | `--export FILE` | save the `--open` view as `.svg` or `.png` and exit |
 | `--compile-commands FILE` | use this compilation database |
@@ -130,9 +133,48 @@ open in draw.io as editable diagrams.
   such as one built on Windows, is ignored, and the log says so.
 - Without a database ruscal scans the root and skips build directories: those
   named `build`, `out` or `target`, and those that hold `CMakeCache.txt`,
-  `build.ninja` or `compile_commands.json`.
+  `build.ninja` or `compile_commands.json`. For Python it also skips virtual
+  environments (folders with a `pyvenv.cfg`), `site-packages`,
+  `dist-packages` and `__pycache__`.
 - A project under `/mnt/c` updates once a second, because WSL sends no file
   events there.
+
+## Python projects
+
+A module is a package: a folder with an `__init__.py`. The files of folders
+inside it without an `__init__.py` of their own belong to it too, and files
+outside every package belong to the root module. A module is named after its
+import name, so `src/pantry/kitchen` is `pantry/kitchen`.
+
+The `__init__.py` decides what a package offers. With an `__all__`, the names
+it lists are public. Without one, every name in the `__init__.py` and in the
+package's files that does not start with `_` is public. Methods of a public
+class are public unless their name starts with `_`.
+
+Libraries are what the project declares in `pyproject.toml`, `uv.lock` and
+`uv.toml`. ruscal reads all three and lists every library any of them names,
+so nothing is lost when they disagree. In `pyproject.toml` it reads
+`[project]` dependencies, optional dependencies, dependency groups, and uv's,
+Poetry's and PDM's own tables. A library that the project declares but never
+imports is listed as "declared, not used". Python has no includes, so a
+module that imports a library and calls nothing in it gets the faint tag,
+marked "imported, nothing called". The packages installed in a virtual environment
+inside the project, such as `.venv`, tell ruscal which import name belongs
+to which library, such as `yaml` to PyYAML. Without them, ruscal guesses from the names.
+
+Python decides little before the program runs, so ruscal follows what the
+code says: imports, constructor calls, `self`, `super()`, type annotations,
+and the functions and lambdas assigned to variables, attributes and
+containers. A method call on an object whose class it cannot tell reaches
+every project method of that name, drawn as a dependent call, unless more
+than eight classes define one. A call through a variable that could hold
+more than 64 functions has no targets, and the report says how many such
+variables there are.
+
+When a folder holds a Python project and a C++ or Rust project, ruscal asks
+on opening which one to analyse. C++ and Rust are analysed together, Python
+on its own. `--language` answers ahead of time, and `--report` and
+`--export` need it in that case.
 
 ## Rust projects
 

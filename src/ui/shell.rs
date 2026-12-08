@@ -582,6 +582,9 @@ fn legend(ui: &mut Ui, scene: &Scene) {
             ui.label(match (kind, include_only) {
                 (TagKind::Utility, _) => "calls this utility module",
                 (TagKind::Library, false) => "calls into this library",
+                (TagKind::Library, true) if scene.imports => {
+                    "imports this library, calls nothing in it"
+                }
                 (TagKind::Library, true) => "includes this library, calls nothing in it",
             });
         });

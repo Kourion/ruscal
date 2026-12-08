@@ -1,11 +1,15 @@
-//! The analysis: turns a C++ and/or Rust project into a `model::Program`.
+//! The analysis: turns a C++ and/or Rust project, or a Python project, into a
+//! `model::Program`.
 //!
 //! Module group:
-//! - `project`   finds C++ translation units (with their compiler arguments)
-//!   and the Cargo manifest
+//! - `project`   finds C++ translation units (with their compiler arguments),
+//!   the Cargo manifest and the Python sources, and says which languages a
+//!   directory holds
 //! - `cmake`     reads which libraries the CMake files find and link
+//! - `pyproject` reads which libraries a Python project declares
 //! - `extract`   parses one C++ translation unit with libclang into raw facts
 //! - `rust`      loads the Cargo workspace with rust-analyzer into raw facts
+//! - `python`    parses the Python sources with tree-sitter into raw facts
 //! - `facts`     the raw-fact vocabulary shared by the modules above/below
 //! - `points_to` a generic solver for "which functions can reach which slot"
 //! - `link`      merges all facts into a program around the solver
@@ -15,7 +19,8 @@
 //! This file only sequences them. It keeps the facts of every translation
 //! unit (and of the Rust workspace), so after a file change only the affected
 //! units are parsed again; linking and solving always run over the whole
-//! program (they are cheap).
+//! program (they are cheap). C++ and Rust are analysed together; Python on
+//! its own: where a directory holds both, someone chooses ([`choices`]).
 //!
 //! Entry points: [`analyze_once`] for one-shot use and [`spawn`] for the
 //! long-running analysis thread fed by file-change batches.
@@ -27,6 +32,8 @@ mod facts;
 mod link;
 mod points_to;
 mod project;
+mod pyproject;
+mod python;
 mod rust;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -37,7 +44,7 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use crate::model::{AnalysisEvent, Program};
+use crate::model::{AnalysisEvent, Language, Program};
 use crate::{error, info};
 use extract::Extractor;
 use facts::{BuildLibrary, TuFacts, TuSpec};
@@ -51,6 +58,8 @@ pub struct Settings {
     pub extra_args: Vec<String>,
     /// Directory names to skip when scanning for sources.
     pub exclude: Vec<String>,
+    /// The languages to analyse; found in the project when empty.
+    pub languages: Vec<Language>,
 }
 
 /// Whether a changed file can affect the analysis.
@@ -58,36 +67,149 @@ pub fn is_relevant_file(path: &Path) -> bool {
     project::is_relevant(path)
 }
 
-/// Analyses the project once.
-pub fn analyze_once(settings: &Settings) -> Result<Program, String> {
-    extract::with_extractor(|extractor| Session::new(settings.clone()).refresh(extractor, None))
+/// The languages of the project in `settings.root`.
+pub fn detect(settings: &Settings) -> Vec<Language> {
+    let root = settings
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| settings.root.clone());
+    project::detect(&root, &settings.exclude)
 }
 
-/// Starts the analysis thread. It analyses the project immediately, then
-/// again for every batch of changed files received on `changes`.
+/// The sets of languages that can be analysed together, of those found: one
+/// set, or Python and the others to choose from.
+pub fn choices(found: &[Language]) -> Vec<Vec<Language>> {
+    project::choices(found)
+}
+
+/// Whether these languages can be analysed together.
+pub fn check_languages(languages: &[Language]) -> Result<(), String> {
+    if languages.contains(&Language::Python) && languages.len() > 1 {
+        return Err(format!(
+            "Python is analysed on its own, not together with {}",
+            Language::list(
+                &languages
+                    .iter()
+                    .copied()
+                    .filter(|l| *l != Language::Python)
+                    .collect::<Vec<_>>()
+            )
+        ));
+    }
+    Ok(())
+}
+
+/// The languages to analyse: the ones asked for, else the ones found when
+/// there is nothing to choose.
+fn resolve_languages(settings: &Settings) -> Result<Vec<Language>, String> {
+    if !settings.languages.is_empty() {
+        check_languages(&settings.languages)?;
+        return Ok(sorted(&settings.languages));
+    }
+    let found = detect(settings);
+    match choices(&found).as_slice() {
+        [] => Ok(Vec::new()),
+        [only] => Ok(only.clone()),
+        several => Err(format!(
+            "{} holds a {} project; choose one with {}",
+            settings.root.display(),
+            Language::list(&found),
+            several
+                .iter()
+                .map(|set| set
+                    .iter()
+                    .map(|l| format!("--language {}", l.label().to_lowercase().replace('+', "p")))
+                    .collect::<Vec<_>>()
+                    .join(" "))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        )),
+    }
+}
+
+fn sorted(languages: &[Language]) -> Vec<Language> {
+    let mut out = languages.to_vec();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Runs `body` with a C++ parser when C++ is among the languages.
+fn with_languages<R>(
+    languages: &[Language],
+    body: impl FnOnce(Option<&mut Extractor<'_>>) -> R,
+) -> R {
+    if languages.is_empty() || languages.contains(&Language::Cpp) {
+        extract::with_extractor(|extractor| body(Some(extractor)))
+    } else {
+        body(None)
+    }
+}
+
+/// Analyses the project once. A project of Python and C++ or Rust needs the
+/// languages chosen in `settings`.
+pub fn analyze_once(settings: &Settings) -> Result<Program, String> {
+    let languages = resolve_languages(settings)?;
+    with_languages(&languages, |extractor| {
+        Session::new(settings.clone(), languages.clone()).refresh(extractor, None)
+    })
+}
+
+/// Starts the analysis thread. It waits for the languages to analyse on
+/// `languages` (sent right away when there is nothing to choose, else once
+/// someone chose), analyses the project, then again for every batch of
+/// changed files received on `changes`.
 pub fn spawn(
     settings: Settings,
+    languages: Receiver<Vec<Language>>,
     changes: Receiver<Vec<PathBuf>>,
     events: Sender<AnalysisEvent>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("analysis".into())
+        .stack_size(64 << 20)
         .spawn(move || {
-            extract::with_extractor(|extractor| {
-                let mut session = Session::new(settings);
+            let Ok(chosen) = languages.recv() else {
+                return;
+            };
+            let chosen = match check_languages(&chosen) {
+                Ok(()) => sorted(&chosen),
+                Err(message) => {
+                    publish(&events, Err(message));
+                    return;
+                }
+            };
+            if !chosen.is_empty() {
+                info!("analysing {}", Language::list(&chosen));
+            }
+            // Changes made while waiting for the choice are in the first
+            // analysis.
+            while changes.try_recv().is_ok() {}
+            with_languages(&chosen, |mut extractor| {
+                let mut session = Session::new(settings, chosen.clone());
                 let _ = events.send(AnalysisEvent::Started {
                     reason: "initial analysis".into(),
                 });
-                publish(&events, session.refresh(extractor, None));
+                publish(&events, session.refresh(extractor.as_deref_mut(), None));
                 while let Ok(batch) = changes.recv() {
                     let mut changed: BTreeSet<PathBuf> = batch.into_iter().collect();
                     while let Ok(more) = changes.try_recv() {
                         changed.extend(more);
                     }
+                    if !chosen.is_empty()
+                        && !changed
+                            .iter()
+                            .any(|p| chosen.iter().any(|l| project::is_relevant_to(p, *l)))
+                    {
+                        continue;
+                    }
                     let reason = describe_change(&changed);
                     info!("re-analysing: {reason}");
                     let _ = events.send(AnalysisEvent::Started { reason });
-                    publish(&events, session.refresh(extractor, Some(&changed)));
+                    publish(
+                        &events,
+                        session.refresh(extractor.as_deref_mut(), Some(&changed)),
+                    );
                 }
             });
         })
@@ -123,57 +245,90 @@ fn describe_change(changed: &BTreeSet<PathBuf>) -> String {
 /// and of the Rust workspace.
 struct Session {
     settings: Settings,
+    /// The languages analysed; every one found when empty.
+    languages: Vec<Language>,
     cache: BTreeMap<PathBuf, (TuSpec, TuFacts)>,
     /// The loaded Rust workspace (if it loaded) and its latest facts.
     rust: Option<(Option<rust::Workspace>, TuFacts)>,
     /// The libraries the CMake files named when the cached facts were
     /// extracted; headers are named after them.
     libraries: Vec<BuildLibrary>,
+    /// The parsed Python sources, and what the project declares.
+    python: Option<(python::Workspace, pyproject::Declared)>,
     generation: u64,
 }
 
 impl Session {
-    fn new(settings: Settings) -> Self {
+    fn new(settings: Settings, languages: Vec<Language>) -> Self {
         Session {
             settings,
+            languages,
             cache: BTreeMap::new(),
             rust: None,
             libraries: Vec::new(),
+            python: None,
             generation: 0,
         }
     }
 
+    fn analyses(&self, language: Language) -> bool {
+        self.languages.is_empty() || self.languages.contains(&language)
+    }
+
     /// Re-analyses the project. With `changed == None` every unit is parsed;
     /// otherwise only units that are new, have new arguments, or saw one of
-    /// the changed files.
+    /// the changed files. `extractor` parses C++; without one there is none.
     fn refresh(
         &mut self,
-        extractor: &mut Extractor<'_>,
+        extractor: Option<&mut Extractor<'_>>,
         changed: Option<&BTreeSet<PathBuf>>,
     ) -> Result<Program, String> {
+        if self.languages == [Language::Python] {
+            return self.refresh_python(changed);
+        }
         let started = Instant::now();
         let s = &self.settings;
-        let project = project::discover(
+        let mut project = project::discover(
             &s.root,
             s.compile_commands.as_deref(),
             &s.extra_args,
             &s.exclude,
         )?;
-        if let Some(reason) = &project.database_ignored {
+        if !self.analyses(Language::Cpp) {
+            project.units.clear();
+            project.libraries.clear();
+        }
+        if !self.analyses(Language::Rust) {
+            project.cargo_manifest = None;
+        }
+        if let Some(reason) = &project.database_ignored
+            && !project.units.is_empty()
+        {
             crate::warn!("{reason}");
         }
         if project.units.is_empty() && project.cargo_manifest.is_none() {
+            let wanted = match self.languages.as_slice() {
+                [Language::Cpp] => "no C++ sources (.cpp, .cc, .cxx, .c++, .C)",
+                [Language::Rust] => "no Cargo.toml",
+                _ => {
+                    "no C++ sources (.cpp, .cc, .cxx, .c++, .C), no Cargo.toml and no Python sources"
+                }
+            };
             return Err(format!(
-                "no C++ sources (.cpp, .cc, .cxx, .c++, .C) and no Cargo.toml found under {}. \
+                "{wanted} found under {}. \
                  Build directories (named build, out, target, node_modules, CMakeFiles or \
-                 cmake-build-*, or holding CMakeCache.txt, build.ninja or \
-                 compile_commands.json), hidden directories and --exclude directories \
+                 cmake-build-*, or holding CMakeCache.txt, build.ninja, compile_commands.json \
+                 or pyvenv.cfg), hidden directories and --exclude directories \
                  are not searched",
                 project.root.display()
             ));
         }
         let mut units = project.units.clone();
-        if let Err(reason) = extractor.check()
+        let check = match &extractor {
+            Some(extractor) => extractor.check(),
+            None => Err("C++ is not analysed".to_string()),
+        };
+        if let Err(reason) = check
             && !units.is_empty()
         {
             if project.cargo_manifest.is_none() {
@@ -182,6 +337,7 @@ impl Session {
             crate::warn!("{reason}; analysing only the Rust part");
             units.clear();
         }
+        let mut extractor = extractor.filter(|_| !units.is_empty());
         if let Some(db) = &project.database {
             info!("using compilation database {}", db.display());
         }
@@ -217,6 +373,9 @@ impl Session {
             if !stale {
                 continue;
             }
+            let Some(extractor) = extractor.as_deref_mut() else {
+                break;
+            };
             let mut facts = extractor.extract(&project.root, spec, &known);
             // Headers the compiler did not find, but the project has: parse
             // again with their directories, a few rounds deep, since the
@@ -311,7 +470,14 @@ impl Session {
         let units = all_units;
         let linked = link::prepare(&project.root, &units, &project.libraries);
         let solution = points_to::solve(&linked.problem);
-        let program = link::assemble(linked, &solution, &project.root, self.generation);
+        let mut program = link::assemble(linked, &solution, &project.root, self.generation);
+        program.languages = [
+            (!self.cache.is_empty(), Language::Cpp),
+            (self.rust.is_some(), Language::Rust),
+        ]
+        .into_iter()
+        .filter_map(|(analysed, language)| analysed.then_some(language))
+        .collect();
         info!(
             "generation {}: parsed {parsed}/{} units, {} modules, {} functions, {} calls ({} found by name only), {} indirect sites ({:.2}s)",
             program.generation,
@@ -321,6 +487,76 @@ impl Session {
             program.calls.len(),
             program.stats.by_name_calls,
             program.indirect_sites.len(),
+            started.elapsed().as_secs_f64()
+        );
+        Ok(program)
+    }
+
+    /// Re-analyses a Python project: the sources that changed are parsed
+    /// again, the dependency files read again when one of them changed.
+    fn refresh_python(&mut self, changed: Option<&BTreeSet<PathBuf>>) -> Result<Program, String> {
+        let started = Instant::now();
+        let root = self.settings.root.canonicalize().map_err(|e| {
+            format!(
+                "cannot open project root {}: {e}",
+                self.settings.root.display()
+            )
+        })?;
+        let files = project::python_files(&root, &self.settings.exclude);
+        if files.is_empty() {
+            return Err(format!(
+                "no Python sources (.py) found under {}. Virtual environments (holding \
+                 pyvenv.cfg), build directories, hidden directories and --exclude \
+                 directories are not searched",
+                root.display()
+            ));
+        }
+        let manifest_changed = changed.is_none_or(|changed| {
+            changed.iter().any(|p| {
+                p.file_name().is_some_and(|n| {
+                    project::PYTHON_DEPENDENCY_FILES.contains(&n.to_string_lossy().as_ref())
+                })
+            })
+        });
+        let (workspace, declared) = match &mut self.python {
+            Some((workspace, declared)) if workspace.root() == root => {
+                if manifest_changed {
+                    *declared = pyproject::read(&root);
+                }
+                (workspace, declared)
+            }
+            python => {
+                let declared = pyproject::read(&root);
+                let workspace = python::Workspace::new(root.clone());
+                let (w, d) = python.insert((workspace, declared));
+                (w, d)
+            }
+        };
+        let declared = &*declared;
+        let parsed = workspace.refresh(&files);
+        let facts = workspace.facts(declared);
+        info!(
+            "Python: {} files ({parsed} parsed), {} functions, {} calls ({} unresolved), {} flows in {:.2}s",
+            facts.files.len(),
+            facts.functions.len(),
+            facts.calls.len(),
+            facts.unresolved_calls,
+            facts.flows.len(),
+            facts.parse_seconds
+        );
+        self.generation += 1;
+        let linked = link::prepare(&root, &[&facts], &declared.libraries);
+        let solution = points_to::solve(&linked.problem);
+        let mut program = link::assemble(linked, &solution, &root, self.generation);
+        program.languages = vec![Language::Python];
+        info!(
+            "generation {}: {} modules, {} functions, {} calls, {} indirect sites, {} slots with too many functions ({:.2}s)",
+            program.generation,
+            program.modules.len(),
+            program.functions.len(),
+            program.calls.len(),
+            program.indirect_sites.len(),
+            program.stats.saturated_slots,
             started.elapsed().as_secs_f64()
         );
         Ok(program)
@@ -371,6 +607,7 @@ mod tests {
             compile_commands: None,
             extra_args: Vec::new(),
             exclude: Vec::new(),
+            languages: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let mut sites = BTreeMap::new();
@@ -457,6 +694,7 @@ int main() {
             compile_commands: None,
             extra_args: vec!["-std=c++20".to_string()],
             exclude: Vec::new(),
+            languages: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -521,6 +759,7 @@ int run(int argc) {
             compile_commands: None,
             extra_args: Vec::new(),
             exclude: Vec::new(),
+            languages: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -560,6 +799,7 @@ int run(int argc) {
             compile_commands: None,
             extra_args: args,
             exclude: vec!["stub".to_string()],
+            languages: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the project analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -1151,6 +1391,7 @@ int main() {
             compile_commands: None,
             extra_args: Vec::new(),
             exclude: Vec::new(),
+            languages: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the C++ sample analyses");
         let sites: BTreeMap<&str, BTreeSet<&str>> = program
@@ -1270,5 +1511,446 @@ int main() {
             logging.contains("log::write"),
             "calls inside macros count: {logging:?}"
         );
+    }
+
+    fn python_sample() -> Program {
+        let settings = Settings {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/pantry"),
+            compile_commands: None,
+            extra_args: Vec::new(),
+            exclude: Vec::new(),
+            languages: Vec::new(),
+        };
+        analyze_once(&settings).expect("the Python sample analyses")
+    }
+
+    fn function<'p>(program: &'p Program, qualified: &str) -> &'p model::Function {
+        program
+            .functions
+            .iter()
+            .find(|f| f.qualified == qualified)
+            .unwrap_or_else(|| panic!("no function {qualified}"))
+    }
+
+    /// Callees of a function, with the kind of call, by qualified name.
+    fn callees(program: &Program, caller: &str) -> BTreeSet<(String, model::CallKind)> {
+        program
+            .calls
+            .iter()
+            .filter(|c| program.functions[c.caller].qualified == caller)
+            .map(|c| (program.functions[c.callee].qualified.clone(), c.kind))
+            .collect()
+    }
+
+    #[test]
+    fn python_packages_are_modules_and_their_init_decides_what_is_public() {
+        let program = python_sample();
+        assert_eq!(program.languages, vec![Language::Python]);
+        let modules: Vec<&str> = program.modules.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(modules, vec!["", "pantry", "pantry/kitchen", "pantry/sync"]);
+        let public = |name: &str| function(&program, name).visibility == model::Visibility::Public;
+        // `pantry/__init__.py` has an `__all__`: what it lists.
+        assert!(public("pantry.core.Pantry.cook"));
+        assert!(public("pantry.core.stock"));
+        assert!(!public("pantry.core.restock"), "imported, not in __all__");
+        assert!(!public("pantry.core._helper"));
+        // `pantry/kitchen/__init__.py` has none: the public names of its
+        // submodules.
+        assert!(public("pantry.kitchen.recipes.boil"));
+        assert!(public("pantry.kitchen.stove.Stove.heat"));
+        assert!(public("pantry.kitchen.timer.Timer.__init__"));
+        assert!(!public("pantry.kitchen.recipes._season"));
+        // `pantry/sync/__init__.py` lists `fetch` only.
+        assert!(public("pantry.sync.remote.fetch"));
+        assert!(!public("pantry.sync.remote.parse"));
+        assert!(!public("pantry.sync._cache.lookup"));
+        // Outside packages everything is public.
+        assert!(public("main.main"));
+        assert_eq!(
+            program.modules[function(&program, "main.main").module].path,
+            ""
+        );
+        // An abstract method has no body of its own.
+        assert!(!function(&program, "pantry.kitchen.stove.Appliance.heat").has_body);
+    }
+
+    #[test]
+    fn python_calls_follow_classes_and_function_values() {
+        use model::CallKind::{Dependent, Direct, Virtual};
+        let program = python_sample();
+        let cook = callees(&program, "pantry.core.Pantry.cook");
+        for expected in [
+            ("pantry.kitchen.stove.Stove.heat", Virtual),
+            ("pantry.kitchen.stove.Oven.heat", Virtual),
+            ("pantry.kitchen.recipes.run", Direct),
+        ] {
+            assert!(
+                cook.contains(&(expected.0.to_string(), expected.1)),
+                "{expected:?} in {cook:?}"
+            );
+        }
+        assert!(
+            callees(&program, "pantry.kitchen.stove.Stove.__init__").contains(&(
+                "pantry.kitchen.stove.Appliance.__init__".to_string(),
+                Direct
+            ))
+        );
+        assert!(
+            callees(&program, "main.main")
+                .contains(&("pantry.core.Pantry.__init__".to_string(), Direct))
+        );
+        // `thing` could be anything: every method of that name.
+        assert_eq!(
+            callees(&program, "pantry.kitchen.stove.warm"),
+            [("pantry.kitchen.stove.Oven.preheat".to_string(), Dependent)].into()
+        );
+        // Reading a property calls it.
+        assert!(
+            callees(&program, "pantry.core._helper")
+                .contains(&("pantry.core.Pantry.size".to_string(), Direct))
+        );
+        let mut sites = BTreeMap::new();
+        for site in &program.indirect_sites {
+            let targets: BTreeSet<String> = site
+                .targets
+                .iter()
+                .map(|&t| program.functions[t].name.clone())
+                .collect();
+            sites.insert(site.text.clone(), targets);
+        }
+        let expect = |text: &str, names: &[&str]| {
+            let found = sites
+                .get(text)
+                .unwrap_or_else(|| panic!("no site {text}: {sites:?}"));
+            let names: BTreeSet<String> = names.iter().map(|n| n.to_string()).collect();
+            assert_eq!(found, &names, "{text}");
+        };
+        expect("STEPS[name](pot)", &["recipes.boil", "recipes.bake"]);
+        expect("self.on_done(self)", &["λ", "recipes.report_done"]);
+        expect("cleanup()", &["Pantry.tidy", "core._helper"]);
+        assert_eq!(sites.len(), 3, "{sites:?}");
+        // The key function handed to `sorted` is part of its caller.
+        assert_eq!(
+            program
+                .functions
+                .iter()
+                .filter(|f| f.kind == model::FunctionKind::Lambda)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn python_libraries_are_what_any_dependency_file_declares() {
+        let program = python_sample();
+        let names: Vec<&str> = program.libraries.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "PyYAML", "httpx", "pytest", "requests", "rich", "std", "urllib3"
+            ]
+        );
+        let library = |name: &str| {
+            program
+                .libraries
+                .iter()
+                .position(|l| l.name == name)
+                .expect("listed")
+        };
+        let requests = &program.libraries[library("requests")];
+        assert_eq!(
+            requests.linked_as,
+            vec!["pyproject.toml: requests>=2.31", "uv.lock: requests 2.32.3"]
+        );
+        assert_eq!(
+            program.libraries[library("httpx")].linked_as,
+            vec!["uv.lock: httpx 0.27.2"]
+        );
+        assert_eq!(
+            program.libraries[library("urllib3")].linked_as,
+            vec!["uv.toml: urllib3<2"]
+        );
+        let calls = |name: &str| -> BTreeSet<String> {
+            program
+                .library_calls
+                .iter()
+                .filter(|c| c.library == library(name))
+                .map(|c| c.function.clone())
+                .collect()
+        };
+        assert_eq!(calls("requests"), ["requests.get".to_string()].into());
+        assert!(calls("rich").contains("rich.console.Console.print"));
+        assert!(calls("std").contains("json.loads"));
+        // PyYAML is imported, and nothing in it called.
+        assert!(calls("PyYAML").is_empty());
+        let yaml: Vec<&model::LibraryInclude> = program
+            .library_includes
+            .iter()
+            .filter(|i| i.library == library("PyYAML"))
+            .collect();
+        assert_eq!(yaml.len(), 1);
+        assert_eq!(yaml[0].header, "yaml");
+        assert_eq!(program.modules[yaml[0].module].path, "pantry/kitchen");
+    }
+
+    #[test]
+    fn python_scoping_imports_and_dispatch() {
+        let program = analyse_files(
+            "python-scopes",
+            &[
+                (
+                    "app/__init__.py",
+                    "from .shapes import *\nfrom . import util\n__all__ = [\"run\"] + shapes.__all__\n__all__ += [\"util\"]\n",
+                ),
+                (
+                    "app/shapes.py",
+                    r#"import functools
+
+__all__ = ["Shape", "Square"]
+
+
+class Shape:
+    registry = {}
+
+    def __init__(self):
+        self.listeners = []
+
+    def area(self) -> float:
+        raise NotImplementedError
+
+    @classmethod
+    def make(cls):
+        return cls()
+
+    @staticmethod
+    def unit() -> "Square":
+        return Square(1)
+
+    def describe(self):
+        return f"{self.area()}"
+
+
+class Square(Shape):
+    def __init__(self, side):
+        super().__init__()
+        self.side = side
+
+    def area(self) -> float:
+        return self.side * self.side
+
+
+def _private():
+    pass
+"#,
+                ),
+                (
+                    "app/util.py",
+                    r#"from app.shapes import Shape, Square
+
+
+def counter():
+    count = 0
+
+    def bump():
+        nonlocal count
+        count += 1
+        report()
+
+    return bump
+
+
+def report():
+    pass
+
+
+def run(shape: Shape):
+    tick = counter()
+    tick()
+    shape.describe()
+    Shape.describe(shape)
+    Square.unit().area()
+    handlers = {}
+    handlers.setdefault("x", report)
+    handlers.get("x", report)()
+    s = Square(2)
+    s.listeners.append(report)
+    for listener in s.listeners:
+        listener()
+
+
+def broken(:
+    pass
+
+
+def after():
+    report()
+"#,
+                ),
+            ],
+            &[],
+        );
+        let pairs = call_pairs(&program);
+        let has = |a: &str, b: &str| pairs.contains(&(a.to_string(), b.to_string()));
+        assert!(has("app.util.run", "app.util.counter"));
+        // A closure returned and called.
+        assert!(has("app.util.run", "app.util.counter.bump"));
+        assert!(has("app.util.counter.bump", "app.util.report"));
+        // Annotated parameter: virtual call, reaching the override.
+        assert!(has("app.util.run", "app.shapes.Shape.describe"));
+        assert!(has("app.shapes.Shape.describe", "app.shapes.Square.area"));
+        // A static method's string-annotated return type.
+        assert!(has("app.util.run", "app.shapes.Shape.unit"));
+        assert!(has("app.util.run", "app.shapes.Square.area"));
+        // Function values in a dict and a list attribute.
+        assert!(has("app.util.run", "app.util.report"));
+        let listener = program
+            .indirect_sites
+            .iter()
+            .find(|s| s.text == "listener()")
+            .expect("the listener call");
+        assert_eq!(
+            listener
+                .targets
+                .iter()
+                .map(|&t| program.functions[t].qualified.as_str())
+                .collect::<Vec<_>>(),
+            vec!["app.util.report"]
+        );
+        // `raise NotImplementedError` makes a method abstract.
+        let area = program
+            .functions
+            .iter()
+            .find(|f| f.qualified == "app.shapes.Shape.area")
+            .expect("area");
+        assert!(!area.has_body && area.is_virtual);
+        // A syntax error is reported, and what follows still parses.
+        assert!(
+            program
+                .diagnostics
+                .iter()
+                .any(|d| d.message.starts_with("syntax error")),
+            "{:?}",
+            program.diagnostics
+        );
+        assert!(has("app.util.after", "app.util.report"));
+        // `__all__` built from another module's `__all__`.
+        let public = |name: &str| {
+            program
+                .functions
+                .iter()
+                .find(|f| f.qualified == name)
+                .is_some_and(|f| f.visibility == model::Visibility::Public)
+        };
+        assert!(public("app.shapes.Square.area"));
+        assert!(public("app.util.run"));
+        assert!(public("app.util.report"), "util is listed");
+        assert!(!public("app.shapes._private"));
+    }
+
+    #[test]
+    fn python_gives_up_on_names_too_common_and_slots_too_full() {
+        // Nine classes with `close` and `handler`, two with `rare` and
+        // `callback`; seventy functions through one identity function.
+        let mut kinds =
+            String::from("def on_done():\n    pass\n\n\ndef on_close():\n    pass\n\n\n");
+        for i in 0..9 {
+            kinds += &format!(
+                "class Common{i}:\n    def __init__(self):\n        self.handler = on_close\n\n    def close(self):\n        pass\n\n\n"
+            );
+        }
+        for i in 0..2 {
+            kinds += &format!(
+                "class Rare{i}:\n    def __init__(self):\n        self.callback = on_done\n\n    def rare(self):\n        pass\n\n\n"
+            );
+        }
+        kinds += "def use(x, y):\n    x.close()\n    x.rare()\n    x.handler()\n    y.callback()\n";
+        let mut many = String::from("def same(value):\n    return value\n\n\n");
+        for i in 0..70 {
+            many += &format!("def f{i}():\n    pass\n\n\nsame(f{i})\n\n\n");
+        }
+        many += "def run():\n    g = same(f0)\n    g()\n    for t in [f1, f2]:\n        t()\n";
+        let program = analyse_files(
+            "python-limits",
+            &[
+                ("shop/__init__.py", ""),
+                ("shop/kinds.py", &kinds),
+                ("shop/many.py", &many),
+            ],
+            &[],
+        );
+        let pairs = call_pairs(&program);
+        let callees = |caller: &str| -> BTreeSet<String> {
+            pairs
+                .iter()
+                .filter(|(a, _)| a == caller)
+                .map(|(_, b)| b.clone())
+                .collect()
+        };
+        let used = callees("shop.kinds.use");
+        assert!(used.contains("shop.kinds.Rare0.rare") && used.contains("shop.kinds.Rare1.rare"));
+        assert!(
+            !used.iter().any(|c| c.ends_with(".close")),
+            "close is too common to say: {used:?}"
+        );
+        // An attribute of an unknown object: a rare name reaches what its
+        // classes store, a common one nothing.
+        assert!(used.contains("shop.kinds.on_done"), "{used:?}");
+        assert!(!used.contains("shop.kinds.on_close"), "{used:?}");
+        let targets = |text: &str| -> Vec<String> {
+            let site = program
+                .indirect_sites
+                .iter()
+                .find(|s| s.text == text)
+                .unwrap_or_else(|| panic!("no site {text}"));
+            site.targets
+                .iter()
+                .map(|&t| program.functions[t].name.clone())
+                .collect()
+        };
+        assert!(
+            targets("g()").is_empty(),
+            "same() returns too many functions"
+        );
+        assert_eq!(targets("t()"), vec!["many.f1", "many.f2"]);
+        assert!(program.stats.saturated_slots > 0);
+    }
+
+    #[test]
+    fn python_and_rust_in_one_directory_need_a_choice() {
+        let root = std::env::temp_dir().join(format!("ruscal-test-choice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/main.rs", "fn main() {}\n"),
+            ("scripts/pkg/__init__.py", "def hello():\n    pass\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("writable");
+            std::fs::write(path, text).expect("writable");
+        }
+        let mut settings = Settings {
+            root: root.clone(),
+            compile_commands: None,
+            extra_args: Vec::new(),
+            exclude: Vec::new(),
+            languages: Vec::new(),
+        };
+        assert_eq!(detect(&settings), vec![Language::Rust, Language::Python]);
+        assert_eq!(
+            choices(&detect(&settings)),
+            vec![vec![Language::Python], vec![Language::Rust]]
+        );
+        let error = analyze_once(&settings).expect_err("ambiguous");
+        assert!(error.contains("--language python"), "{error}");
+        settings.languages = vec![Language::Python];
+        let program = analyze_once(&settings).expect("Python analyses");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(program.languages, vec![Language::Python]);
+        let modules: Vec<&str> = program.modules.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(modules, vec!["pkg"]);
+        assert!(check_languages(&[Language::Python, Language::Cpp]).is_err());
     }
 }

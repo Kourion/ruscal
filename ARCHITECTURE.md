@@ -9,8 +9,10 @@ document follows that path through the code.
 ruscal runs four threads:
 
 1. The watcher collects file events and sends batches of changed files.
-2. The analysis thread owns libclang and rust-analyzer. It turns each batch
-   into a `model::Program`.
+2. The analysis thread owns libclang, rust-analyzer and the Python parser.
+   It waits for the languages to analyse, which the window asks for when a
+   folder holds a Python project next to a C++ or Rust one, then turns each
+   batch into a `model::Program`.
 3. The graph thread turns the latest program and the latest request into a
    laid-out `scene::Scene`.
 4. The window runs on the main thread. It draws scenes and sends requests,
@@ -30,7 +32,7 @@ The modules talk only through two plain-data contracts, `model` and `scene`.
 | `model` | contract from analysis to graph: modules, functions, calls, slots, flows, library calls | none |
 | `scene` | contract between graph and window: requests, boxes, edges, tags, panels, inspector text | none |
 | `watcher` | debounced batches of changed files, from inotify or polling | logging |
-| `analysis/` | turns a C++ or Rust project into a `model::Program` | model, logging |
+| `analysis/` | turns a C++, Rust or Python project into a `model::Program` | model, logging |
 | `graph/` | turns a program and a request into a `scene::Scene` | model, scene, logging |
 | `ui/` | the window | scene, palette, logging |
 | `palette` | colours, independent of any renderer | scene |
@@ -41,13 +43,15 @@ The modules talk only through two plain-data contracts, `model` and `scene`.
 A module group has parts that make sense alone. Its `mod.rs` puts them in
 sequence.
 
-- `analysis/`: `project` finds the C++ files with their compiler flags and the
-  Cargo manifest. `cmake` reads which libraries the CMake files find and
-  link. `extract` turns C++ into facts and is the only user of
-  libclang. `rust` turns Rust into facts and is the only user of
-  rust-analyzer. `link` merges the facts and calls `points_to`, a solver over
-  integers that knows neither language. `facts` is the vocabulary between
-  them.
+- `analysis/`: `project` tells which languages a folder holds, and finds the
+  C++ files with their compiler flags, the Cargo manifest and the Python
+  files. `cmake` reads which libraries the CMake files find and link, and
+  `pyproject` the libraries a Python project declares. `extract` turns C++
+  into facts and is the only user of libclang. `rust` turns Rust into facts
+  and is the only user of rust-analyzer. `python` turns Python into facts and
+  is the only user of tree-sitter. `link` merges the facts and calls
+  `points_to`, a solver over integers that knows no language. `facts` is the
+  vocabulary between them.
 - `graph/`: `views` decides what a view shows. `layout` places boxes and routes
   edges. `labels` places the call counts. `mod.rs` runs the loop and places the
   tags and the corner panels.
@@ -177,6 +181,58 @@ code takes about 15 seconds, and later edits take 0.5 to 2 seconds.
 
 ![Function values in the Rust sample](docs/rust-pointers.png)
 
+## Python analysis
+
+tree-sitter parses every `.py` file outside virtual environments and
+package directories. On a change only the changed files are parsed again,
+but the facts come from all of them each time. The first load parses on
+several threads.
+
+A package, a folder with an `__init__.py`, is a module, named after its
+import name: `src/pantry/kitchen` is `pantry/kitchen`. Folders inside it
+without an `__init__.py` belong to it, and files outside every package to
+the root module. The `__init__.py` decides what is public: the names in its
+`__all__`, or without one every name without a leading `_`.
+
+Python decides little before the program runs. `python` learns the classes
+of objects from constructor calls, `self` and `cls`, annotations (also in
+strings, `Optional`, unions and generics), and what functions return. It
+walks the code three times: the first two passes let these types settle
+across files, the third records the facts.
+
+| Call kind | Example | Resolved to |
+|---|---|---|
+| direct | `helper()`, `Stove()`, `super().heat()` | the callee (a class's `__init__`) |
+| virtual | `self.heat()`, `stove.heat()` with `stove: Stove` | the method and its overrides |
+| dependent | `x.heat()`, nothing known about `x` | every project method `heat`, unless built-in types have one or more than 8 classes define one |
+| callable | `handler()`, `STEPS[name](pot)`, `self.cleanups` in a loop | the functions that can reach the callee |
+| library | `requests.get(url)`, `json.loads(s)` | a call into that library; a project function passed to it is called on the caller's behalf |
+
+An attribute of an object whose class is unknown may be the field of that
+name in any class that has one. Two slots per name stand for all of them,
+`F|py:*.<name>` for what is stored and `F|py:*?.<name>` for what is read,
+and each field is joined to them once, so the flows grow with the number of
+reads and fields, not with their product. A name more than 8 classes use
+joins none of them.
+
+Without types, function values still spread far: an identity function's
+parameter receives everything passed to it. The facts of a Python project
+therefore set a limit of 64 functions per slot (see the solver below). On a
+large mix of installed packages, 4,800 files with 89,000 functions, the
+analysis takes about 45 seconds, and 56,000 slots reach the limit.
+
+The libraries are the top-level packages of the imports. The standard
+library's are `std`. A package installed in a virtual environment inside
+the project maps to its distribution through the `RECORD` of its
+`.dist-info`, so `yaml` is PyYAML. Without one, ruscal matches the declared
+names, a short list of aliases and the usual `python-` and `py` affixes.
+`pyproject` reads the declared libraries from `pyproject.toml` (`[project]`,
+dependency groups, and uv's, Poetry's and PDM's tables), `uv.lock` (what the
+project's own packages depend on) and `uv.toml`, and keeps every library any
+of them names. Python has no includes: a module that imports a library and
+calls nothing in it gets the include-only tag, which the window then calls
+"imported".
+
 ## Calls found by name
 
 The compilers resolve only the code they compile. A file that does not
@@ -237,6 +293,10 @@ restricted to function values.
 4. The solver propagates values until nothing changes. An indirect call site
    is a slot too, so a callback passed through another indirect call is still
    found.
+5. A language may set a limit of values per slot (Python sets 64). A slot
+   that would hold more is saturated: it is left empty, so is every slot it
+   flows into, and a call through it has no targets. No slot then holds more
+   than the limit, which bounds the work. C++ and Rust set no limit.
 
 A call site lists every function that may arrive there. In both samples, each
 indirect call lists only functions that can arrive there.
@@ -259,6 +319,8 @@ Each call into code outside the project records only the library name.
   (`vcpkg_installed/`, `_deps/`) is outside the project.
 - Rust uses the crate, named after the direct dependency it comes through. The
   standard library crates are all `std`.
+- Python uses the top-level package of the import, mapped to the
+  distribution that provides it (see Python analysis).
 
 `cmake` reads the names from every `CMakeLists.txt` and `*.cmake` file
 outside build directories, without running CMake: the packages of
@@ -365,7 +427,16 @@ function pointers pushed through a `&mut Vec`, a static table of `fn`
 pointers, a returned function pointer, closures in generic parameters and
 struct fields, calls inside a macro and test code.
 
-`cargo test` checks that both samples resolve every indirect call to the right
+`examples/pantry` is a Python kitchen, with the package in `src/pantry`. Its
+cases include an `__init__.py` with `__all__` and one without, a private
+submodule, an abstract base class with overrides, a dict of functions, a
+list of bound methods and `functools.partial`, a callback stored by another
+class, lambdas kept and lambdas handed to `sorted`, a property, and a test
+folder without `__init__.py`. Its `pyproject.toml`, `uv.lock` and `uv.toml`
+each declare libraries the others do not, one library is imported without
+calls, and another is declared and never imported.
+
+`cargo test` checks that the samples resolve every indirect call to the right
 functions. `docs/examples/` holds draw.io exports of both samples and of
 ruscal's own code, and `docs/ruscal-report.txt` is the `--report` output for
 ruscal itself.
@@ -373,7 +444,7 @@ ruscal itself.
 ## Development
 
 ```bash
-cargo test                                   # analysis, layout, export and both samples
+cargo test                                   # analysis, layout, export and the samples
 cargo test stress -- --ignored --nocapture   # layout on 3,000 random graphs
 cargo clippy
 ```
