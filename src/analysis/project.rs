@@ -94,24 +94,6 @@ pub fn is_relevant(path: &Path) -> bool {
         })
 }
 
-/// Whether a change to this file can change the analysis of `language`.
-pub fn is_relevant_to(path: &Path, language: Language) -> bool {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    match language {
-        Language::Cpp => {
-            is_source(path)
-                || is_header(path)
-                || name == "compile_commands.json"
-                || is_cmake_file(&name)
-        }
-        Language::Rust => has_extension(path, &["rs"]) || name == "Cargo.toml",
-        Language::Python => is_python(path) || PYTHON_DEPENDENCY_FILES.contains(&name.as_str()),
-    }
-}
-
 /// The languages of the project at `root`: C++ when there are C++ sources,
 /// Rust with a `Cargo.toml` in the root, Python with a Python manifest in the
 /// root or a package anywhere, or with `.py` files and nothing else.

@@ -101,10 +101,6 @@ pub struct TuFacts {
     pub diagnostics: Vec<(Option<Loc>, String)>,
     pub unresolved_calls: usize,
     pub parse_seconds: f64,
-    /// At most this many functions per slot ([`super::points_to::Problem::limit`]).
-    /// Set where the analysis knows no types (Python), so that one widely
-    /// shared slot does not make every call through it reach everything.
-    pub value_limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

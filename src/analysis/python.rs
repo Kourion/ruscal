@@ -1,52 +1,31 @@
 //! Parses a Python project's sources with tree-sitter into raw facts.
 //!
-//! Python decides little before the program runs; this follows what the code
-//! says, as far as names and annotations tell.
+//! Modules: a package, a directory with `__init__.py`, is a module, with the
+//! files of directories inside it that have none. Files outside every
+//! package belong to the root module. A module is named after its import
+//! name: `pantry/kitchen` for `pantry.kitchen`, wherever it is (`src/…`).
 //!
-//! Modules: a package, a directory with `__init__.py`, is a module. Its files
-//! belong to it, and so do those of directories inside it without an
-//! `__init__.py` of their own. Files outside every package belong to the
-//! root module. A module is named after its import name: `pantry/kitchen` for
-//! the package `pantry.kitchen`, wherever its directory is (`src/pantry/…`).
-//!
-//! Public interface: what a package exports. With an `__all__` in its
-//! `__init__.py`, the names listed there, and the public names of the
-//! submodules listed there; without one, every name of the `__init__.py` and
-//! of its submodules that does not start with `_`, in submodules whose name
-//! does not start with `_` either. A module's own `__all__` says which of its
-//! names are public. Methods of public classes are public unless their name
+//! Public interface: with an `__all__` in a package's `__init__.py`, the
+//! names listed there and the public names of the submodules listed there;
+//! without one, the names of the `__init__.py` and of its submodules not
+//! starting with `_`. Methods of public classes are public unless their name
 //! starts with `_` (`__dunder__` methods are public). Files outside packages
 //! export what they define.
 //!
-//! Calls are resolved from what the names in them are bound to, and from the
-//! classes of objects where constructor calls, annotations and `self` tell:
-//! - project functions and classes, defined or imported: direct calls (a
-//!   class call calls its `__init__`);
-//! - methods of objects of a known class: virtual calls, which reach the
-//!   overrides in subclasses; `super()` calls: direct calls;
-//! - methods of objects of unknown class: every project method of that name
-//!   (dependent calls), unless built-in types have a method of that name or
-//!   more than [`MAX_BY_NAME`] classes define one;
-//! - variables, parameters, attributes, subscripts and call results:
-//!   indirect calls through the function values assigned to them;
-//! - imported libraries and built-ins: library calls. A project function or
-//!   lambda handed to a library is called on the caller's behalf.
-//!
-//! An attribute of an object of unknown class may be the field of that name
-//! of any class that has one, again while few classes do. Without types,
-//! function values still spread far in a large program (an identity
-//! function's parameter receives everything passed to it), so a slot that
-//! could hold more than [`MAX_VALUES`] functions is given up on
-//! ([`super::points_to::Problem::limit`]), and calls through it have no
-//! targets.
+//! Calls are resolved from what names are bound to, and from the classes of
+//! objects where constructor calls, annotations and `self` tell: project
+//! functions and classes make direct calls, methods of objects of known class
+//! virtual ones, methods of objects of unknown class dependent calls to every
+//! project method of that name. Function values in variables, parameters,
+//! attributes and containers make indirect calls. Imported libraries and
+//! built-ins make library calls; a project function handed to one is called
+//! on the caller's behalf.
 //!
 //! Keys follow `facts`: functions `py:<module>.<qualified name>`, lambdas
-//! `<enclosing key>@λ<line offset>:<column>`, code at module level
+//! `<enclosing key>@λ<line offset>:<column>`, module code
 //! `py:<module>.[module code]`; slots `V|<function key>|<name>` for locals,
-//! `V|py:<module>.<name>` for module variables,
-//! `F|py:<module>.<Class>.<name>` for attributes, `F|py:*.<name>` for what
-//! is stored in the attribute of an unknown object and `F|py:*?.<name>` for
-//! what reading one may see.
+//! `V|py:<module>.<name>` for module variables and
+//! `F|py:<module>.<Class>.<name>` for attributes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -62,480 +41,63 @@ use super::pyproject::Declared;
 
 /// Top-level modules of the standard library (CPython 3.13, and those
 /// removed in recent versions).
-const STDLIB: &[&str] = &[
-    "__future__",
-    "_thread",
-    "abc",
-    "aifc",
-    "antigravity",
-    "argparse",
-    "array",
-    "ast",
-    "asynchat",
-    "asyncio",
-    "asyncore",
-    "atexit",
-    "audioop",
-    "base64",
-    "bdb",
-    "binascii",
-    "bisect",
-    "builtins",
-    "bz2",
-    "cProfile",
-    "calendar",
-    "cgi",
-    "cgitb",
-    "chunk",
-    "cmath",
-    "cmd",
-    "code",
-    "codecs",
-    "codeop",
-    "collections",
-    "colorsys",
-    "compileall",
-    "concurrent",
-    "configparser",
-    "contextlib",
-    "contextvars",
-    "copy",
-    "copyreg",
-    "crypt",
-    "csv",
-    "ctypes",
-    "curses",
-    "dataclasses",
-    "datetime",
-    "dbm",
-    "decimal",
-    "difflib",
-    "dis",
-    "distutils",
-    "doctest",
-    "email",
-    "encodings",
-    "ensurepip",
-    "enum",
-    "errno",
-    "faulthandler",
-    "fcntl",
-    "filecmp",
-    "fileinput",
-    "fnmatch",
-    "fractions",
-    "ftplib",
-    "functools",
-    "gc",
-    "genericpath",
-    "getopt",
-    "getpass",
-    "gettext",
-    "glob",
-    "graphlib",
-    "grp",
-    "gzip",
-    "hashlib",
-    "heapq",
-    "hmac",
-    "html",
-    "http",
-    "idlelib",
-    "imaplib",
-    "imghdr",
-    "imp",
-    "importlib",
-    "inspect",
-    "io",
-    "ipaddress",
-    "itertools",
-    "json",
-    "keyword",
-    "lib2to3",
-    "linecache",
-    "locale",
-    "logging",
-    "lzma",
-    "mailbox",
-    "mailcap",
-    "marshal",
-    "math",
-    "mimetypes",
-    "mmap",
-    "modulefinder",
-    "msilib",
-    "msvcrt",
-    "multiprocessing",
-    "netrc",
-    "nis",
-    "nntplib",
-    "nt",
-    "ntpath",
-    "nturl2path",
-    "numbers",
-    "opcode",
-    "operator",
-    "optparse",
-    "os",
-    "ossaudiodev",
-    "pathlib",
-    "pdb",
-    "pickle",
-    "pickletools",
-    "pipes",
-    "pkgutil",
-    "platform",
-    "plistlib",
-    "poplib",
-    "posix",
-    "posixpath",
-    "pprint",
-    "profile",
-    "pstats",
-    "pty",
-    "pwd",
-    "py_compile",
-    "pyclbr",
-    "pydoc",
-    "pydoc_data",
-    "pyexpat",
-    "queue",
-    "quopri",
-    "random",
-    "re",
-    "readline",
-    "reprlib",
-    "resource",
-    "rlcompleter",
-    "runpy",
-    "sched",
-    "secrets",
-    "select",
-    "selectors",
-    "shelve",
-    "shlex",
-    "shutil",
-    "signal",
-    "site",
-    "smtpd",
-    "smtplib",
-    "sndhdr",
-    "socket",
-    "socketserver",
-    "spwd",
-    "sqlite3",
-    "sre_compile",
-    "sre_constants",
-    "sre_parse",
-    "ssl",
-    "stat",
-    "statistics",
-    "string",
-    "stringprep",
-    "struct",
-    "subprocess",
-    "sunau",
-    "symtable",
-    "sys",
-    "sysconfig",
-    "syslog",
-    "tabnanny",
-    "tarfile",
-    "telnetlib",
-    "tempfile",
-    "termios",
-    "textwrap",
-    "this",
-    "threading",
-    "time",
-    "timeit",
-    "tkinter",
-    "token",
-    "tokenize",
-    "tomllib",
-    "trace",
-    "traceback",
-    "tracemalloc",
-    "tty",
-    "turtle",
-    "turtledemo",
-    "types",
-    "typing",
-    "unicodedata",
-    "unittest",
-    "urllib",
-    "uu",
-    "uuid",
-    "venv",
-    "warnings",
-    "wave",
-    "weakref",
-    "webbrowser",
-    "winreg",
-    "winsound",
-    "wsgiref",
-    "xdrlib",
-    "xml",
-    "xmlrpc",
-    "zipapp",
-    "zipfile",
-    "zipimport",
-    "zlib",
-    "zoneinfo",
-];
+const STDLIB: &str = "__future__ _thread abc aifc antigravity argparse array ast asynchat asyncio asyncore \
+    atexit audioop base64 bdb binascii bisect builtins bz2 cProfile calendar cgi cgitb \
+    chunk cmath cmd code codecs codeop collections colorsys compileall concurrent \
+    configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses \
+    datetime dbm decimal difflib dis distutils doctest email encodings ensurepip enum \
+    errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc \
+    genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http \
+    idlelib imaplib imghdr imp importlib inspect io ipaddress itertools json keyword \
+    lib2to3 linecache locale logging lzma mailbox mailcap marshal math mimetypes mmap \
+    modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path \
+    numbers opcode operator optparse os ossaudiodev pathlib pdb pickle pickletools pipes \
+    pkgutil platform plistlib poplib posix posixpath pprint profile pstats pty pwd \
+    py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline reprlib \
+    resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal \
+    site smtpd smtplib sndhdr socket socketserver spwd sqlite3 sre_compile sre_constants \
+    sre_parse ssl stat statistics string stringprep struct subprocess sunau symtable sys \
+    sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading \
+    time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle \
+    turtledemo types typing unicodedata unittest urllib uu uuid venv warnings wave weakref \
+    webbrowser winreg winsound wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib \
+    zoneinfo";
 
 /// Built-in functions and types.
-const BUILTINS: &[&str] = &[
-    "abs",
-    "aiter",
-    "all",
-    "anext",
-    "any",
-    "ascii",
-    "bin",
-    "bool",
-    "breakpoint",
-    "bytearray",
-    "bytes",
-    "callable",
-    "chr",
-    "classmethod",
-    "compile",
-    "complex",
-    "delattr",
-    "dict",
-    "dir",
-    "divmod",
-    "enumerate",
-    "eval",
-    "exec",
-    "exit",
-    "filter",
-    "float",
-    "format",
-    "frozenset",
-    "getattr",
-    "globals",
-    "hasattr",
-    "hash",
-    "help",
-    "hex",
-    "id",
-    "input",
-    "int",
-    "isinstance",
-    "issubclass",
-    "iter",
-    "len",
-    "list",
-    "locals",
-    "map",
-    "max",
-    "memoryview",
-    "min",
-    "next",
-    "object",
-    "oct",
-    "open",
-    "ord",
-    "pow",
-    "print",
-    "property",
-    "quit",
-    "range",
-    "repr",
-    "reversed",
-    "round",
-    "set",
-    "setattr",
-    "slice",
-    "sorted",
-    "staticmethod",
-    "str",
-    "sum",
-    "super",
-    "tuple",
-    "type",
-    "vars",
-    "zip",
-    "__import__",
-    "NotImplemented",
-    "Ellipsis",
-];
+const BUILTINS: &str = "abs aiter all anext any ascii bin bool breakpoint bytearray bytes callable chr \
+    classmethod compile complex delattr dict dir divmod enumerate eval exec exit filter \
+    float format frozenset getattr globals hasattr hash help hex id input int isinstance \
+    issubclass iter len list locals map max memoryview min next object oct open ord pow \
+    print property quit range repr reversed round set setattr slice sorted staticmethod \
+    str sum super tuple type vars zip __import__ NotImplemented Ellipsis";
 
 /// Methods of the built-in types `str`, `bytes`, `list`, `dict`, `set` and
 /// `tuple`: called on an object of unknown type, they are taken for these.
-const VALUE_METHODS: &[&str] = &[
-    "add",
-    "append",
-    "capitalize",
-    "casefold",
-    "center",
-    "clear",
-    "copy",
-    "count",
-    "decode",
-    "difference",
-    "difference_update",
-    "discard",
-    "encode",
-    "endswith",
-    "expandtabs",
-    "extend",
-    "find",
-    "format",
-    "format_map",
-    "fromkeys",
-    "get",
-    "index",
-    "insert",
-    "intersection",
-    "intersection_update",
-    "isalnum",
-    "isalpha",
-    "isascii",
-    "isdecimal",
-    "isdigit",
-    "isdisjoint",
-    "isidentifier",
-    "islower",
-    "isnumeric",
-    "isprintable",
-    "isspace",
-    "issubset",
-    "issuperset",
-    "istitle",
-    "isupper",
-    "items",
-    "join",
-    "keys",
-    "ljust",
-    "lower",
-    "lstrip",
-    "partition",
-    "pop",
-    "popitem",
-    "remove",
-    "removeprefix",
-    "removesuffix",
-    "replace",
-    "reverse",
-    "rfind",
-    "rindex",
-    "rjust",
-    "rpartition",
-    "rsplit",
-    "rstrip",
-    "setdefault",
-    "sort",
-    "split",
-    "splitlines",
-    "startswith",
-    "strip",
-    "swapcase",
-    "symmetric_difference",
-    "symmetric_difference_update",
-    "title",
-    "translate",
-    "union",
-    "update",
-    "upper",
-    "values",
-    "zfill",
-];
+const VALUE_METHODS: &str = "add append capitalize casefold center clear copy count decode difference \
+    difference_update discard encode endswith expandtabs extend find format format_map \
+    fromkeys get index insert intersection intersection_update isalnum isalpha isascii \
+    isdecimal isdigit isdisjoint isidentifier islower isnumeric isprintable isspace \
+    issubset issuperset istitle isupper items join keys ljust lower lstrip partition pop \
+    popitem remove removeprefix removesuffix replace reverse rfind rindex rjust rpartition \
+    rsplit rstrip setdefault sort split splitlines startswith strip swapcase \
+    symmetric_difference symmetric_difference_update title translate union update upper \
+    values zfill";
 
 /// Container methods that store their arguments in the container.
-const INSERTS: &[&str] = &[
-    "append",
-    "extend",
-    "insert",
-    "add",
-    "update",
-    "setdefault",
-    "appendleft",
-    "extendleft",
-    "put",
-    "put_nowait",
-];
+const INSERTS: &str =
+    "append extend insert add update setdefault appendleft extendleft put put_nowait";
 
 /// Container methods that hand out what the container holds.
-const GETTERS: &[&str] = &[
-    "get",
-    "pop",
-    "popleft",
-    "popitem",
-    "setdefault",
-    "values",
-    "items",
-    "copy",
-    "get_nowait",
-];
+const GETTERS: &str = "get pop popleft popitem setdefault values items copy get_nowait";
 
 /// Library functions that hand their arguments back (wrapped) instead of
 /// calling them.
-const WRAPPERS: &[&str] = &[
-    "partial",
-    "partialmethod",
-    "wraps",
-    "cast",
-    "copy",
-    "deepcopy",
-    "list",
-    "tuple",
-    "set",
-    "frozenset",
-    "dict",
-    "sorted",
-    "reversed",
-    "iter",
-    "next",
-    "chain",
-    "OrderedDict",
-    "defaultdict",
-    "deque",
-    "ChainMap",
-    "MappingProxyType",
-    "field",
-    "staticmethod",
-    "classmethod",
-    "property",
-    "cached_property",
-    "cache",
-    "lru_cache",
-];
-
-/// The built-in types whose objects are tracked as values.
-const VALUE_TYPES: &[&str] = &[
-    "list",
-    "dict",
-    "set",
-    "frozenset",
-    "tuple",
-    "str",
-    "bytes",
-    "bytearray",
-    "int",
-    "float",
-    "bool",
-    "complex",
-];
+const WRAPPERS: &str = "partial partialmethod wraps cast copy deepcopy list tuple set frozenset dict sorted \
+    reversed iter next chain OrderedDict defaultdict deque ChainMap MappingProxyType field \
+    staticmethod classmethod property cached_property cache lru_cache";
 
 /// At most this many types are kept per expression or slot.
 const MAX_TYPES: usize = 16;
-/// Expressions nested deeper than this (long chains of `+`) are not
-/// followed further, so the walk stays within the thread's stack.
-const MAX_DEPTH: usize = 160;
-/// At most this many functions per slot. Without types, a value that goes
-/// into a widely shared slot (an identity function's parameter, the field
-/// of a common name) reaches much of the program; a call through a slot
-/// that may hold more than this says nothing about its target.
-const MAX_VALUES: usize = 64;
-/// `x.run()` with nothing known about `x` may call any method named `run`,
-/// and `x.size` may be any field named `size`, but only while few classes
-/// define one. A name more common than this (`get`, `name`, `type` in a
-/// large code base) says nothing about the object: the call stays
-/// unresolved, and the field is left alone.
-const MAX_BY_NAME: usize = 8;
 
 /// The parsed sources of a Python project.
 pub struct Workspace {
@@ -589,9 +151,18 @@ impl Workspace {
             }
         }
         self.files.retain(|relative, _| listed.contains(relative));
-        let parsed = parse_all(changed);
-        let count = parsed.len();
-        self.files.extend(parsed);
+        let mut parser = Parser::new();
+        if let Err(e) = parser.set_language(&tree_sitter_python::LANGUAGE.into()) {
+            crate::warn!("cannot load the Python grammar: {e}");
+            return 0;
+        }
+        let mut count = 0;
+        for (relative, text) in changed {
+            if let Some(tree) = parser.parse(&text, None) {
+                self.files.insert(relative, Source { text, tree });
+                count += 1;
+            }
+        }
         self.parse_seconds = started.elapsed().as_secs_f64();
         count
     }
@@ -599,12 +170,7 @@ impl Workspace {
     /// The facts of the whole project.
     pub fn facts(&self, declared: &Declared) -> TuFacts {
         let started = Instant::now();
-        let root_name = self
-            .root
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let mut analysis = Analysis::new(&self.files, &root_name, declared);
+        let mut analysis = Analysis::new(&self.files, declared);
         analysis.outline();
         analysis.link_classes();
         analysis.visibility();
@@ -613,52 +179,16 @@ impl Workspace {
             analysis.record = pass == 2;
             analysis.walk_all();
         }
-        analysis.wire_wild_attributes();
         let mut facts = analysis.finish();
-        facts.value_limit = Some(MAX_VALUES);
         facts.main_file = self.root.clone();
         facts.parse_seconds = self.parse_seconds + started.elapsed().as_secs_f64();
         facts
     }
 }
 
-/// Parses the sources, on several threads when there are many.
-fn parse_all(sources: Vec<(String, String)>) -> Vec<(String, Source)> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(sources.len().div_ceil(32))
-        .max(1);
-    let parse = |chunk: Vec<(String, String)>| {
-        let mut parser = Parser::new();
-        if let Err(e) = parser.set_language(&tree_sitter_python::LANGUAGE.into()) {
-            crate::warn!("cannot load the Python grammar: {e}");
-            return Vec::new();
-        }
-        chunk
-            .into_iter()
-            .filter_map(|(relative, text)| {
-                let tree = parser.parse(&text, None)?;
-                Some((relative, Source { text, tree }))
-            })
-            .collect::<Vec<_>>()
-    };
-    if threads == 1 {
-        return parse(sources);
-    }
-    let mut chunks: Vec<Vec<(String, String)>> = (0..threads).map(|_| Vec::new()).collect();
-    for (i, source) in sources.into_iter().enumerate() {
-        chunks[i % threads].push(source);
-    }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| scope.spawn(move || parse(chunk)))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
-    })
+/// Whether `name` is one of the whitespace-separated words of `list`.
+fn listed(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|w| w == name)
 }
 
 type FileId = usize;
@@ -713,7 +243,7 @@ struct File<'t> {
     submodule: String,
     is_init: bool,
     /// The `__init__.py` of its module.
-    init: Option<FileId>,
+    init: Option<String>,
     bindings: HashMap<String, Binding>,
     /// Names assigned at module level.
     assigned: HashSet<String>,
@@ -789,15 +319,12 @@ struct Class<'t> {
     outer: Option<ClassId>,
     enclosing: Option<FnId>,
     methods: HashMap<String, FnId>,
-    nested: HashMap<String, ClassId>,
     /// Attributes assigned in the class body or through `self`, and where
     /// first.
     attrs: BTreeMap<String, Loc>,
     /// Class-level annotations: `name: Type`.
     annotations: Vec<(String, Node<'t>)>,
-    abstract_meta: bool,
     bases: Vec<ClassId>,
-    lib_bases: Vec<(String, String)>,
     mro: Vec<ClassId>,
     protocol: bool,
     public: bool,
@@ -816,8 +343,6 @@ enum Ty {
     /// A method bound to an object; `true` when the object may be of a
     /// subclass.
     Method(FnId, bool),
-    /// Any of these methods.
-    Methods(Vec<FnId>),
     /// `super()` in this class; `true` for an instance.
     Super(ClassId, bool),
     /// A library module, function or class: library, dotted path.
@@ -826,10 +351,6 @@ enum Ty {
     LibValue(String, String),
     /// A built-in function or type.
     Builtin(String),
-    /// A value of a built-in type, with the types of what it holds.
-    Value(&'static str, Vec<Ty>),
-    /// A method of a built-in type.
-    ValueMethod(&'static str, String),
     /// Something callable (`Callable[…]` annotations).
     Callable,
 }
@@ -874,24 +395,6 @@ fn add_tys(into: &mut Vec<Ty>, tys: Vec<Ty>) {
             into.push(ty);
         }
     }
-}
-
-/// A value of a built-in type holding values of these types (one level
-/// deep).
-fn value(kind: &'static str, elements: Vec<Ty>) -> Ty {
-    let elements = elements
-        .into_iter()
-        .map(|t| match t {
-            Ty::Value(k, _) => Ty::Value(k, Vec::new()),
-            other => other,
-        })
-        .take(MAX_TYPES)
-        .collect();
-    Ty::Value(kind, elements)
-}
-
-fn value_type(name: &str) -> Option<&'static str> {
-    VALUE_TYPES.iter().copied().find(|t| *t == name)
 }
 
 #[derive(Debug, Clone)]
@@ -940,15 +443,8 @@ struct Analysis<'t> {
     subclasses: HashMap<ClassId, Vec<ClassId>>,
     /// Methods by name, without `__dunder__` ones.
     methods_by_name: HashMap<String, Vec<FnId>>,
-    /// Attribute name → classes that have it.
-    attr_classes: HashMap<String, Vec<ClassId>>,
     /// Attributes assigned from outside their class.
     extra_attrs: HashSet<(ClassId, String)>,
-    /// Attribute names assigned on objects of unknown class, with the
-    /// first place that does.
-    wild_attrs: HashMap<String, Loc>,
-    /// Attribute names read on objects of unknown class.
-    wild_reads: HashSet<String>,
     /// What each module exports.
     exported: Vec<BTreeSet<String>>,
     slot_tys: HashMap<String, Vec<Ty>>,
@@ -962,8 +458,6 @@ struct Analysis<'t> {
     lambdas: HashSet<String>,
     used_inits: BTreeSet<FileId>,
     includes: HashSet<(FileId, String)>,
-    /// How deep the outline or walk is in the syntax tree.
-    depth: usize,
 }
 
 // ----- tree helpers ------------------------------------------------------------
@@ -1017,12 +511,21 @@ fn parent_dir(dir: &str) -> Option<&str> {
     }
 }
 
+/// `dir/name`, or `name` in the root.
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
 fn split_file(relative: &str) -> (&str, &str) {
     relative.rsplit_once('/').unwrap_or(("", relative))
 }
 
 fn is_builtin(name: &str) -> bool {
-    BUILTINS.contains(&name)
+    listed(BUILTINS, name)
         || (name.starts_with(|c: char| c.is_ascii_uppercase())
             && [
                 "Error",
@@ -1037,165 +540,82 @@ fn is_builtin(name: &str) -> bool {
 }
 
 impl<'t> Analysis<'t> {
-    fn new(sources: &'t BTreeMap<String, Source>, root_name: &str, declared: &'t Declared) -> Self {
-        let package_dirs: BTreeSet<&str> = sources
-            .keys()
-            .filter_map(|r| {
-                let (dir, name) = split_file(r);
-                (name == "__init__.py").then_some(dir)
-            })
-            .collect();
-        // Per file: the module directory, its top package's parent.
-        struct Place<'a> {
-            module_dir: Option<&'a str>,
-            dotted: String,
-            module_dotted: String,
-        }
+    fn new(sources: &'t BTreeMap<String, Source>, declared: &'t Declared) -> Self {
+        let is_package = |dir: &str| sources.contains_key(&join(dir, "__init__.py"));
         let to_dotted = |path: &str| -> String {
             let path = path.strip_suffix(".py").unwrap_or(path);
-            let path = path.strip_suffix("/__init__").unwrap_or(path);
-            let path = if path == "__init__" { "" } else { path };
-            path.replace('/', ".")
+            let path = path.strip_suffix("__init__").unwrap_or(path);
+            path.trim_end_matches('/').replace('/', ".")
         };
-        let inside = |base: Option<&str>, path: &str| -> String {
-            match base {
-                Some("") => path.to_string(),
-                Some(base) => path
-                    .strip_prefix(base)
-                    .and_then(|p| p.strip_prefix('/'))
-                    .unwrap_or(path)
-                    .to_string(),
-                None if path.is_empty() => root_name.to_string(),
-                None => format!("{root_name}/{path}"),
-            }
-        };
-        let mut places = Vec::new();
-        for relative in sources.keys() {
-            let (dir, _) = split_file(relative);
-            let mut module_dir = None;
-            let mut d = Some(dir);
-            while let Some(candidate) = d {
-                if package_dirs.contains(candidate) {
-                    module_dir = Some(candidate);
-                    break;
-                }
-                d = parent_dir(candidate);
-            }
-            let place = match module_dir {
-                Some(m) => {
-                    let mut top = m;
-                    while let Some(p) = parent_dir(top)
-                        && package_dirs.contains(p)
-                    {
-                        top = p;
-                    }
-                    let base = parent_dir(top);
-                    Place {
-                        module_dir: Some(m),
-                        dotted: to_dotted(&inside(base, relative)),
-                        module_dotted: to_dotted(&inside(base, m)),
-                    }
-                }
-                None => Place {
-                    module_dir: None,
-                    dotted: to_dotted(relative),
-                    module_dotted: String::new(),
-                },
-            };
-            places.push(place);
-        }
-        // Two packages with one import name (two programs in one
-        // repository): those are named by their directories.
-        let mut dirs_of: HashMap<&str, BTreeSet<&str>> = HashMap::new();
-        for place in &places {
-            if let Some(m) = place.module_dir {
-                dirs_of.entry(&place.module_dotted).or_default().insert(m);
-            }
-        }
         let mut files = Vec::new();
         let mut by_relative = HashMap::new();
-        for ((relative, source), place) in sources.iter().zip(&places) {
+        let mut by_dotted: HashMap<String, FileId> = HashMap::new();
+        let mut packages = HashSet::new();
+        for (relative, source) in sources {
             let (dir, name) = split_file(relative);
             let is_init = name == "__init__.py";
-            let module = match place.module_dir {
-                Some(m)
-                    if dirs_of
-                        .get(place.module_dotted.as_str())
-                        .is_some_and(|d| d.len() > 1) =>
-                {
-                    m.to_string()
-                }
-                Some(_) => place.module_dotted.replace('.', "/"),
-                None => String::new(),
-            };
-            let submodule = match place.module_dir {
-                Some(_) if is_init && place.module_dir == Some(dir) => String::new(),
+            // The package the file is in, and the directory its top package
+            // is in: import names start there.
+            let mut module_dir = Some(dir);
+            while let Some(d) = module_dir.filter(|d| !is_package(d)) {
+                module_dir = parent_dir(d);
+            }
+            let (dotted, module, submodule) = match module_dir {
                 Some(m) => {
-                    let rest = if m.is_empty() {
-                        relative.as_str()
-                    } else {
-                        relative
-                            .strip_prefix(m)
-                            .and_then(|r| r.strip_prefix('/'))
-                            .unwrap_or(relative)
+                    let mut top = m;
+                    while let Some(p) = parent_dir(top).filter(|p| is_package(p)) {
+                        top = p;
+                    }
+                    let base = parent_dir(top).unwrap_or("");
+                    let strip = |path: &'t str| {
+                        path.strip_prefix(base)
+                            .map_or(path, |p| p.trim_start_matches('/'))
                     };
+                    let dotted = to_dotted(strip(relative));
+                    let rest = relative[m.len()..].trim_start_matches('/');
                     let first = rest.split('/').next().unwrap_or(rest);
-                    first.strip_suffix(".py").unwrap_or(first).to_string()
+                    let submodule = if is_init && m == dir { "" } else { first };
+                    let submodule = submodule.strip_suffix(".py").unwrap_or(submodule);
+                    (
+                        dotted,
+                        to_dotted(strip(m)).replace('.', "/"),
+                        submodule.to_string(),
+                    )
                 }
-                None => String::new(),
+                None => (to_dotted(relative), String::new(), String::new()),
             };
-            let package = place.module_dir.map(|_| {
-                if is_init {
-                    place.dotted.clone()
-                } else {
-                    place
-                        .dotted
-                        .rsplit_once('.')
-                        .map_or(String::new(), |(p, _)| p.to_string())
-                }
+            let id = files.len();
+            if module_dir.is_some() {
+                by_dotted.entry(dotted.clone()).or_insert(id);
+                let parts: Vec<&str> = dotted.split('.').collect();
+                packages.extend((1..parts.len()).map(|n| parts[..n].join(".")));
+            }
+            let package = module_dir.map(|_| match dotted.rsplit_once('.') {
+                _ if is_init => dotted.clone(),
+                Some((parent, _)) => parent.to_string(),
+                None => String::new(),
             });
-            by_relative.insert(relative.clone(), files.len());
+            by_relative.insert(relative.clone(), id);
             files.push(File {
                 relative: relative.clone(),
                 src: &source.text,
                 root: source.tree.root_node(),
-                dotted: place.dotted.clone(),
+                init_key: format!("py:{dotted}.[module code]"),
+                dotted,
                 package,
-                script_dir: place.module_dir.is_none().then(|| dir.to_string()),
+                script_dir: module_dir.is_none().then(|| dir.to_string()),
                 module,
                 submodule,
                 is_init,
-                init: None,
+                init: module_dir.map(|m| join(m, "__init__.py")),
                 bindings: HashMap::new(),
                 assigned: HashSet::new(),
                 all: None,
                 stars: Vec::new(),
-                init_key: format!("py:{}.[module code]", place.dotted),
             });
-        }
-        let mut by_dotted: HashMap<String, FileId> = HashMap::new();
-        let mut packages = HashSet::new();
-        for (id, place) in places.iter().enumerate() {
-            if place.module_dir.is_some() {
-                by_dotted.entry(place.dotted.clone()).or_insert(id);
-                let parts: Vec<&str> = place.dotted.split('.').collect();
-                for n in 1..parts.len() {
-                    packages.insert(parts[..n].join("."));
-                }
-            }
         }
         for (id, file) in files.iter().enumerate() {
             by_dotted.entry(to_dotted(&file.relative)).or_insert(id);
-        }
-        for (id, place) in places.iter().enumerate() {
-            if let Some(m) = place.module_dir {
-                let init = if m.is_empty() {
-                    "__init__.py".to_string()
-                } else {
-                    format!("{m}/__init__.py")
-                };
-                files[id].init = by_relative.get(&init).copied();
-            }
         }
         Analysis {
             declared,
@@ -1211,10 +631,7 @@ impl<'t> Analysis<'t> {
             overriders: HashMap::new(),
             subclasses: HashMap::new(),
             methods_by_name: HashMap::new(),
-            attr_classes: HashMap::new(),
             extra_attrs: HashSet::new(),
-            wild_attrs: HashMap::new(),
-            wild_reads: HashSet::new(),
             exported: Vec::new(),
             slot_tys: HashMap::new(),
             record: false,
@@ -1226,7 +643,6 @@ impl<'t> Analysis<'t> {
             lambdas: HashSet::new(),
             used_inits: BTreeSet::new(),
             includes: HashSet::new(),
-            depth: 0,
         }
     }
 
@@ -1250,7 +666,7 @@ impl<'t> Analysis<'t> {
 
     fn library_of(&self, dotted: &str) -> String {
         let top = dotted.split('.').next().unwrap_or(dotted);
-        if STDLIB.contains(&top) {
+        if listed(STDLIB, top) {
             "std".to_string()
         } else {
             self.declared.library_of(dotted)
@@ -1284,11 +700,6 @@ impl<'t> Analysis<'t> {
                     .push(f);
             }
         }
-        for (c, class) in self.classes.iter().enumerate() {
-            for attr in class.attrs.keys() {
-                self.attr_classes.entry(attr.clone()).or_default().push(c);
-            }
-        }
         self.exported = (0..self.files.len()).map(|f| self.exports(f, 0)).collect();
     }
 
@@ -1306,22 +717,6 @@ impl<'t> Analysis<'t> {
     }
 
     fn outline_node(
-        &mut self,
-        file: FileId,
-        node: Node<'t>,
-        scope: Scope,
-        prefix: &str,
-        enclosing: Option<FnId>,
-    ) {
-        if self.depth > MAX_DEPTH {
-            return;
-        }
-        self.depth += 1;
-        self.outline_kind(file, node, scope, prefix, enclosing);
-        self.depth -= 1;
-    }
-
-    fn outline_kind(
         &mut self,
         file: FileId,
         node: Node<'t>,
@@ -1424,24 +819,6 @@ impl<'t> Analysis<'t> {
                 if let Some(right) = field(node, "right") {
                     self.outline_node(file, right, scope, prefix, enclosing);
                 }
-            }
-            "call" if matches!(scope, Scope::Module) => {
-                // `__all__.extend([...])`, `__all__.append("x")`
-                if let Some(function) = field(node, "function")
-                    && function.kind() == "attribute"
-                    && field(function, "object").is_some_and(|o| self.text(file, o) == "__all__")
-                    && let Some(arguments) = field(node, "arguments")
-                {
-                    let mut parts = Vec::new();
-                    for argument in named(arguments) {
-                        parts.extend(self.all_parts(file, argument));
-                    }
-                    self.files[file]
-                        .all
-                        .get_or_insert_with(Vec::new)
-                        .extend(parts);
-                }
-                self.outline_children(file, node, scope, prefix, enclosing);
             }
             "for_statement" | "for_in_clause" => {
                 if let Some(left) = field(node, "left") {
@@ -1578,44 +955,33 @@ impl<'t> Analysis<'t> {
     }
 
     fn outline_import(&mut self, file: FileId, node: Node<'t>, scope: Scope) {
+        // A library module: bound to `name`, imported in `file`.
+        let library = |this: &mut Self, dotted: &str, path: String| {
+            let library = this.library_of(dotted);
+            this.include(file, node, &library, dotted);
+            Binding::Lib(library, path)
+        };
         if node.kind() == "import_statement" {
             for name in fields(node, "name") {
-                let (dotted_node, alias) = match name.kind() {
+                let (dotted, alias) = match name.kind() {
                     "aliased_import" => (field(name, "name"), field(name, "alias")),
                     _ => (Some(name), None),
                 };
-                let Some(dotted_node) = dotted_node else {
+                let Some(dotted) = dotted.map(|d| self.text(file, d)) else {
                     continue;
                 };
-                let dotted = self.text(file, dotted_node).to_string();
-                let project = self.resolve_module(file, &dotted);
-                match alias {
-                    Some(alias) => {
-                        let alias = self.text(file, alias).to_string();
-                        let binding = match project {
-                            Some(binding) => binding,
-                            None => {
-                                let library = self.library_of(&dotted);
-                                self.include(file, node, &library, &dotted);
-                                Binding::Lib(library, dotted.clone())
-                            }
-                        };
-                        self.bind(file, scope, alias, binding);
-                    }
-                    None => {
-                        let top = dotted.split('.').next().unwrap_or(&dotted).to_string();
-                        let binding = match project {
-                            Some(_) => self.resolve_module(file, &top),
-                            None => {
-                                let library = self.library_of(&dotted);
-                                self.include(file, node, &library, &dotted);
-                                Some(Binding::Lib(library, top.clone()))
-                            }
-                        };
-                        if let Some(binding) = binding {
-                            self.bind(file, scope, top, binding);
-                        }
-                    }
+                let top = dotted.split('.').next().unwrap_or(dotted);
+                // `import a.b` binds `a`; `import a.b as c` binds `a.b`.
+                let (bound, path) = match alias {
+                    Some(alias) => (self.text(file, alias), dotted),
+                    None => (top, top),
+                };
+                let binding = match self.resolve_module(file, dotted) {
+                    Some(_) => self.resolve_module(file, path),
+                    None => Some(library(self, dotted, path.to_string())),
+                };
+                if let Some(binding) = binding {
+                    self.bind(file, scope, bound.to_string(), binding);
                 }
             }
             return;
@@ -1624,40 +990,34 @@ impl<'t> Analysis<'t> {
         let Some(module_node) = field(node, "module_name") else {
             return;
         };
-        let (dotted, relative) = if module_node.kind() == "relative_import" {
-            let text = self.text(file, module_node);
-            let level = text.chars().take_while(|c| *c == '.').count();
-            let rest = text[level..].trim();
+        let text = self.text(file, module_node);
+        let level = text.chars().take_while(|c| *c == '.').count();
+        let dotted = if level > 0 {
             let Some(package) = self.files[file].package.clone() else {
                 return;
             };
             let mut parts: Vec<&str> = package.split('.').filter(|p| !p.is_empty()).collect();
-            for _ in 1..level {
-                parts.pop();
-            }
-            if !rest.is_empty() {
-                parts.push(rest);
-            }
-            (parts.join("."), true)
+            parts.truncate(parts.len() + 1 - level.min(parts.len() + 1));
+            parts.extend(Some(text[level..].trim()).filter(|r| !r.is_empty()));
+            parts.join(".")
         } else {
-            (self.text(file, module_node).to_string(), false)
+            text.to_string()
         };
-        let target = self.resolve_module(file, &dotted);
         let names: Vec<(String, String)> = fields(node, "name")
             .into_iter()
-            .filter_map(|name| match name.kind() {
-                "aliased_import" => Some((
-                    self.text(file, field(name, "name")?).to_string(),
-                    self.text(file, field(name, "alias")?).to_string(),
-                )),
-                _ => {
-                    let text = self.text(file, name).to_string();
-                    Some((text.clone(), text))
-                }
+            .filter_map(|name| {
+                let (name, alias) = match name.kind() {
+                    "aliased_import" => (field(name, "name")?, field(name, "alias")?),
+                    _ => (name, name),
+                };
+                Some((
+                    self.text(file, name).to_string(),
+                    self.text(file, alias).to_string(),
+                ))
             })
             .collect();
         let star = named(node).iter().any(|c| c.kind() == "wildcard_import");
-        match target {
+        match self.resolve_module(file, &dotted) {
             Some(Binding::Module(m)) => {
                 for (name, alias) in names {
                     self.bind(file, scope, alias, Binding::From(m, name));
@@ -1674,18 +1034,15 @@ impl<'t> Analysis<'t> {
                 }
             }
             Some(_) => {}
-            None if relative || dotted.is_empty() => {}
+            None if level > 0 || dotted.is_empty() || dotted == "__future__" => {}
             None => {
-                if dotted == "__future__" {
-                    return;
-                }
-                let library = self.library_of(&dotted);
-                self.include(file, node, &library, &dotted);
                 for (name, alias) in names {
-                    let binding = Binding::Lib(library.clone(), format!("{dotted}.{name}"));
+                    let binding = library(self, &dotted, format!("{dotted}.{name}"));
                     self.bind(file, scope, alias, binding);
                 }
                 if star {
+                    let library = self.library_of(&dotted);
+                    self.include(file, node, &library, &dotted);
                     self.files[file].stars.push(Star::Lib(library, dotted));
                 }
             }
@@ -1953,17 +1310,12 @@ impl<'t> Analysis<'t> {
             format!("{prefix}.{name}")
         };
         let mut base_nodes = Vec::new();
-        let mut abstract_meta = false;
         if let Some(superclasses) = field(node, "superclasses") {
-            for base in named(superclasses) {
-                if base.kind() == "keyword_argument" {
-                    if let Some(value) = field(base, "value") {
-                        abstract_meta |= self.text(file, value).ends_with("ABCMeta");
-                    }
-                } else {
-                    base_nodes.push(base);
-                }
-            }
+            base_nodes.extend(
+                named(superclasses)
+                    .into_iter()
+                    .filter(|b| b.kind() != "keyword_argument"),
+            );
         }
         let outer = match scope {
             Scope::Class(c) => Some(c),
@@ -1979,22 +1331,16 @@ impl<'t> Analysis<'t> {
             outer,
             enclosing,
             methods: HashMap::new(),
-            nested: HashMap::new(),
             attrs: BTreeMap::new(),
             annotations: Vec::new(),
-            abstract_meta,
             bases: Vec::new(),
-            lib_bases: Vec::new(),
             mro: Vec::new(),
             protocol: false,
             public: false,
         });
         self.class_of_node.insert((file, node.id()), id);
-        match scope {
-            Scope::Class(c) => {
-                self.classes[c].nested.insert(name, id);
-            }
-            _ => self.bind(file, scope, name, Binding::Class(id)),
+        if !matches!(scope, Scope::Class(_)) {
+            self.bind(file, scope, name, Binding::Class(id));
         }
         if let Some(body) = field(node, "body") {
             self.outline_children(file, body, Scope::Class(id), &qualified, enclosing);
@@ -2019,22 +1365,16 @@ impl<'t> Analysis<'t> {
                     self.classes[c].protocol = true;
                 }
                 for ty in self.static_eval(file, enclosing, outer, base).tys {
-                    match ty {
-                        Ty::Class(b) if b != c => self.classes[c].bases.push(b),
-                        Ty::Lib(library, path) => self.classes[c].lib_bases.push((library, path)),
-                        Ty::Builtin(name) if name != "object" => {
-                            self.classes[c].lib_bases.push(("std".to_string(), name))
-                        }
-                        _ => {}
+                    if let Ty::Class(b) = ty
+                        && b != c
+                    {
+                        self.classes[c].bases.push(b);
                     }
                 }
             }
-            if self.classes[c].abstract_meta {
-                self.classes[c].protocol = true;
-            }
         }
         for c in 0..self.classes.len() {
-            let mro = self.linearize(c, &mut Vec::new());
+            let mro = self.linearize(c);
             self.classes[c].mro = mro;
         }
         // Subclasses, transitively.
@@ -2088,45 +1428,17 @@ impl<'t> Analysis<'t> {
         }
     }
 
-    /// C3 linearisation of the project classes; depth-first where the bases
-    /// cannot be linearised.
-    fn linearize(&self, c: ClassId, visiting: &mut Vec<ClassId>) -> Vec<ClassId> {
-        if visiting.contains(&c) {
-            return vec![c];
-        }
-        visiting.push(c);
-        let bases = self.classes[c].bases.clone();
-        let mut sequences: Vec<Vec<ClassId>> =
-            bases.iter().map(|&b| self.linearize(b, visiting)).collect();
-        sequences.push(bases.clone());
-        visiting.pop();
-        let mut out = vec![c];
-        loop {
-            sequences.retain(|s| !s.is_empty());
-            if sequences.is_empty() {
-                return out;
-            }
-            let head = sequences
-                .iter()
-                .map(|s| s[0])
-                .find(|&h| sequences.iter().all(|s| !s[1..].contains(&h)));
-            let Some(head) = head else {
-                // Inconsistent: depth first, each class once.
-                let mut out = vec![c];
-                let mut stack: Vec<ClassId> = bases.iter().rev().copied().collect();
-                while let Some(next) = stack.pop() {
-                    if !out.contains(&next) {
-                        out.push(next);
-                        stack.extend(self.classes[next].bases.iter().rev().copied());
-                    }
-                }
-                return out;
-            };
-            out.push(head);
-            for s in &mut sequences {
-                s.retain(|&x| x != head);
+    /// The class and its project bases, depth first, each once.
+    fn linearize(&self, c: ClassId) -> Vec<ClassId> {
+        let mut out = Vec::new();
+        let mut stack = vec![c];
+        while let Some(next) = stack.pop() {
+            if !out.contains(&next) {
+                out.push(next);
+                stack.extend(self.classes[next].bases.iter().rev());
             }
         }
+        out
     }
 
     fn find_method(&self, c: ClassId, name: &str) -> Option<FnId> {
@@ -2134,18 +1446,6 @@ impl<'t> Analysis<'t> {
             .mro
             .iter()
             .find_map(|&k| self.classes[k].methods.get(name).copied())
-    }
-
-    fn lib_bases(&self, c: ClassId) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for &k in &self.classes[c].mro {
-            for base in &self.classes[k].lib_bases {
-                if !out.contains(base) {
-                    out.push(base.clone());
-                }
-            }
-        }
-        out
     }
 
     /// The class whose attribute `name` objects of class `c` use.
@@ -2262,7 +1562,7 @@ impl<'t> Analysis<'t> {
         if f.package.is_none() || f.is_init {
             return own;
         }
-        let Some(init) = f.init else {
+        let Some(&init) = f.init.as_ref().and_then(|i| self.by_relative.get(i)) else {
             return own && !f.submodule.starts_with('_');
         };
         let init_file = &self.files[init];
@@ -2309,19 +1609,14 @@ impl<'t> Analysis<'t> {
             let file = self.funcs[f].file;
             let enclosing = self.funcs[f].enclosing;
             let key = self.funcs[f].key.clone();
-            let annotated: Vec<(usize, Node<'t>, ParamKind)> = self.funcs[f]
+            let annotated: Vec<(usize, Node<'t>)> = self.funcs[f]
                 .params
                 .iter()
                 .enumerate()
-                .filter_map(|(i, p)| Some((i, p.annotation?, p.kind)))
+                .filter_map(|(i, p)| Some((i, p.annotation?)))
                 .collect();
-            for (i, annotation, kind) in annotated {
+            for (i, annotation) in annotated {
                 let tys = self.annotation(file, enclosing, annotation);
-                let tys = match kind {
-                    ParamKind::Plain => tys,
-                    ParamKind::Args => vec![value("tuple", tys)],
-                    ParamKind::Kwargs => vec![value("dict", tys)],
-                };
                 self.add_slot_tys(&format!("P|{key}|{i}"), tys);
             }
             if let Some(returns) = self.funcs[f].returns {
@@ -2340,169 +1635,69 @@ impl<'t> Analysis<'t> {
         }
     }
 
-    /// The types an annotation names.
+    /// The types an annotation names: the classes named, and for a generic
+    /// container (`list[Stove]`, `Optional["Oven"]`) those of its parameters.
     fn annotation(&mut self, file: FileId, enclosing: Option<FnId>, node: Node<'t>) -> Vec<Ty> {
+        let mut out = Vec::new();
         match node.kind() {
-            "type" => named(node)
-                .into_iter()
-                .next()
-                .map(|n| self.annotation(file, enclosing, n))
-                .unwrap_or_default(),
             "string" => {
-                let content: String = named(node)
-                    .into_iter()
-                    .filter(|c| c.kind() == "string_content")
-                    .map(|c| self.text(file, c))
-                    .collect();
-                self.text_annotation(file, enclosing, &content)
-            }
-            "union_type" | "binary_operator" => {
-                let mut out = Vec::new();
-                for child in named(node) {
-                    add_tys(&mut out, self.annotation(file, enclosing, child));
+                // A forward reference: every dotted name in it.
+                let text = self
+                    .text(file, node)
+                    .trim_matches(|c| c == '"' || c == '\'');
+                for name in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')) {
+                    if !name.is_empty() {
+                        add_tys(&mut out, self.dotted_instance(file, enclosing, name));
+                    }
                 }
-                out
             }
             "identifier" | "attribute" => {
                 if last_segment(self.text(file, node)) == "Callable" {
                     return vec![Ty::Callable];
                 }
-                let tys = self.static_eval(file, enclosing, None, node).tys;
-                instances(tys)
+                out = instances(self.static_eval(file, enclosing, None, node).tys);
             }
             "generic_type" | "subscript" => {
-                let (base, params): (Option<Node<'t>>, Vec<Node<'t>>) =
-                    if node.kind() == "subscript" {
-                        (field(node, "value"), fields(node, "subscript"))
+                let children = named(node);
+                let (base, params) = if node.kind() == "subscript" {
+                    (field(node, "value"), fields(node, "subscript"))
+                } else {
+                    let params = children.iter().find(|c| c.kind() == "type_parameter");
+                    (
+                        children.first().copied(),
+                        params.map(|p| named(*p)).unwrap_or_default(),
+                    )
+                };
+                let Some(base) = base else { return out };
+                let name = last_segment(self.text(file, base));
+                if matches!(name, "Callable" | "Literal") {
+                    return if name == "Callable" {
+                        vec![Ty::Callable]
                     } else {
-                        let children = named(node);
-                        let params = children
-                            .iter()
-                            .find(|c| c.kind() == "type_parameter")
-                            .map(|p| named(*p))
-                            .unwrap_or_default();
-                        (children.first().copied(), params)
+                        out
                     };
-                let Some(base) = base else { return Vec::new() };
-                let name = last_segment(self.text(file, base)).to_string();
-                let mut each: Vec<Vec<Ty>> = params
-                    .iter()
-                    .map(|p| self.annotation(file, enclosing, *p))
-                    .collect();
-                let all = |each: &[Vec<Ty>]| -> Vec<Ty> {
-                    let mut out = Vec::new();
-                    for tys in each {
-                        add_tys(&mut out, tys.clone());
-                    }
-                    out
-                };
-                match name.as_str() {
-                    "Optional" | "Union" => all(&each),
-                    "Annotated" | "ClassVar" | "Final" | "Required" | "NotRequired"
-                    | "ReadOnly" | "InitVar" => each.drain(..).next().unwrap_or_default(),
-                    "Awaitable" | "Coroutine" => each.pop().unwrap_or_default(),
-                    "type" | "Type" => each
-                        .drain(..)
-                        .next()
-                        .unwrap_or_default()
+                }
+                out = instances(self.static_eval(file, enclosing, None, base).tys);
+                if !out.is_empty() {
+                    return out;
+                }
+                for param in params {
+                    add_tys(&mut out, self.annotation(file, enclosing, param));
+                }
+                if matches!(name, "type" | "Type") {
+                    out = out
                         .into_iter()
                         .filter_map(|t| match t {
                             Ty::Instance(c) => Some(Ty::Class(c)),
                             _ => None,
                         })
-                        .collect(),
-                    "list" | "List" | "Sequence" | "MutableSequence" | "Iterable" | "Iterator"
-                    | "Collection" | "Generator" | "AsyncIterator" | "AsyncIterable"
-                    | "AsyncGenerator" | "deque" | "Deque" | "Reversible" => {
-                        let first = each.drain(..).next().unwrap_or_default();
-                        vec![value("list", first)]
-                    }
-                    "set" | "Set" | "frozenset" | "FrozenSet" | "AbstractSet" | "MutableSet" => {
-                        let first = each.drain(..).next().unwrap_or_default();
-                        vec![value("set", first)]
-                    }
-                    "tuple" | "Tuple" => vec![value("tuple", all(&each))],
-                    "dict" | "Dict" | "Mapping" | "MutableMapping" | "DefaultDict"
-                    | "defaultdict" | "OrderedDict" | "ChainMap" | "Counter" => {
-                        let last = each.pop().unwrap_or_default();
-                        vec![value("dict", last)]
-                    }
-                    "Callable" => vec![Ty::Callable],
-                    "Literal" => Vec::new(),
-                    _ => {
-                        let tys = self.static_eval(file, enclosing, None, base).tys;
-                        instances(tys)
-                    }
+                        .collect();
                 }
             }
-            _ => Vec::new(),
-        }
-    }
-
-    /// A string annotation (`"Stove"`, `"list[Stove] | None"`), parsed as
-    /// an expression.
-    fn text_annotation(&mut self, file: FileId, enclosing: Option<FnId>, text: &str) -> Vec<Ty> {
-        let mut out = Vec::new();
-        let mut depth = 0;
-        let mut start = 0;
-        let mut pieces = Vec::new();
-        for (i, c) in text.char_indices() {
-            match c {
-                '[' => depth += 1,
-                ']' => depth -= 1,
-                '|' if depth == 0 => {
-                    pieces.push(&text[start..i]);
-                    start = i + 1;
+            _ => {
+                for child in named(node) {
+                    add_tys(&mut out, self.annotation(file, enclosing, child));
                 }
-                _ => {}
-            }
-        }
-        pieces.push(&text[start..]);
-        for piece in pieces {
-            let piece = piece.trim();
-            if piece == "None" || piece.is_empty() {
-                continue;
-            }
-            if let Some(open) = piece.find('[')
-                && piece.ends_with(']')
-            {
-                let base = &piece[..open];
-                let inner = &piece[open + 1..piece.len() - 1];
-                let parameters: Vec<Vec<Ty>> = split_top_level(inner)
-                    .into_iter()
-                    .map(|p| self.text_annotation(file, enclosing, p))
-                    .collect();
-                let mut flat = Vec::new();
-                for tys in &parameters {
-                    add_tys(&mut flat, tys.clone());
-                }
-                let tys = match last_segment(base) {
-                    "Optional" | "Union" => flat,
-                    "list" | "List" | "Sequence" | "Iterable" | "Iterator" => {
-                        vec![value(
-                            "list",
-                            parameters.into_iter().next().unwrap_or_default(),
-                        )]
-                    }
-                    "dict" | "Dict" | "Mapping" => {
-                        vec![value(
-                            "dict",
-                            parameters.into_iter().last().unwrap_or_default(),
-                        )]
-                    }
-                    "type" | "Type" => flat
-                        .into_iter()
-                        .filter_map(|t| match t {
-                            Ty::Instance(c) => Some(Ty::Class(c)),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => self.dotted_instance(file, enclosing, base),
-                };
-                add_tys(&mut out, tys);
-            } else {
-                let tys = self.dotted_instance(file, enclosing, piece);
-                add_tys(&mut out, tys);
             }
         }
         out
@@ -2625,64 +1820,7 @@ impl<'t> Analysis<'t> {
     }
 
     fn walk(&mut self, node: Node<'t>) {
-        if self.depth > MAX_DEPTH {
-            return;
-        }
-        self.depth += 1;
-        self.walk_kind(node);
-        self.depth -= 1;
-    }
-
-    fn walk_kind(&mut self, node: Node<'t>) {
         match node.kind() {
-            "module" | "block" | "else_clause" | "finally_clause" | "case_clause" => {
-                for child in named(node) {
-                    self.walk(child);
-                }
-            }
-            "if_statement" | "elif_clause" | "while_statement" => {
-                for child in named(node) {
-                    match child.kind() {
-                        "block" | "elif_clause" | "else_clause" => self.walk(child),
-                        _ => {
-                            self.eval(child);
-                        }
-                    }
-                }
-            }
-            "try_statement" => {
-                for child in named(node) {
-                    self.walk(child);
-                }
-            }
-            "except_clause" | "except_group_clause" => {
-                for child in named(node) {
-                    if child.kind() == "block" {
-                        self.walk(child);
-                    } else if child.kind() == "as_pattern" {
-                        if let Some(inner) = named(child).into_iter().next() {
-                            self.eval(inner);
-                        }
-                    } else {
-                        self.eval(child);
-                    }
-                }
-            }
-            "match_statement" => {
-                for subject in fields(node, "subject") {
-                    self.eval(subject);
-                }
-                if let Some(body) = field(node, "body") {
-                    for case in named(body) {
-                        if let Some(guard) = field(case, "guard") {
-                            self.eval(guard);
-                        }
-                        if let Some(consequence) = field(case, "consequence") {
-                            self.walk(consequence);
-                        }
-                    }
-                }
-            }
             "expression_statement" => {
                 for child in named(node) {
                     self.statement_expression(child);
@@ -2697,10 +1835,7 @@ impl<'t> Analysis<'t> {
             }
             "for_statement" => {
                 let items = match field(node, "right") {
-                    Some(right) => {
-                        let e = self.eval(right);
-                        self.elements(&e)
-                    }
+                    Some(right) => self.eval(right),
                     None => Eval::default(),
                 };
                 if let Some(left) = field(node, "left") {
@@ -2751,12 +1886,6 @@ impl<'t> Analysis<'t> {
             | "continue_statement"
             | "type_alias_statement"
             | "comment" => {}
-            "raise_statement" | "assert_statement" | "delete_statement" | "print_statement"
-            | "exec_statement" => {
-                for child in named(node) {
-                    self.eval(child);
-                }
-            }
             _ => {
                 self.eval(node);
             }
@@ -2811,18 +1940,6 @@ impl<'t> Analysis<'t> {
                     add_tys(&mut e.tys, tys);
                 }
                 for target in targets {
-                    // `a, b = x, y`: pairwise.
-                    if let Some(right) = right
-                        && is_sequence(target.kind())
-                        && is_sequence(right.kind())
-                        && named(target).len() == named(right).len()
-                    {
-                        for (t, r) in named(target).into_iter().zip(named(right)) {
-                            let value = self.eval_quietly(r);
-                            self.assign(t, &value);
-                        }
-                        continue;
-                    }
                     self.assign(target, &e);
                 }
             }
@@ -2841,15 +1958,6 @@ impl<'t> Analysis<'t> {
         }
     }
 
-    /// Evaluates an expression already evaluated once in this statement,
-    /// recording nothing again.
-    fn eval_quietly(&mut self, node: Node<'t>) -> Eval {
-        let record = std::mem::replace(&mut self.record, false);
-        let e = self.eval(node);
-        self.record = record;
-        e
-    }
-
     fn returned(&mut self, e: Eval, site: Node<'t>) {
         let Some(owner) = self.owners.last() else {
             return;
@@ -2863,17 +1971,9 @@ impl<'t> Analysis<'t> {
         self.flow(&key, e.vals, &loc);
     }
 
-    fn define_function(&mut self, node: Node<'t>, decorators: Vec<Node<'t>>) {
-        let Some(&f) = self.fn_of_node.get(&(self.file, node.id())) else {
-            // An `@overload`: its decorators and defaults still run.
-            for decorator in decorators {
-                for expression in named(decorator) {
-                    self.eval(expression);
-                }
-            }
-            return;
-        };
-        let key = self.funcs[f].key.clone();
+    /// Evaluates decorators: a project function used as one is called with
+    /// what it decorates (`function`, a key), a library one is a library call.
+    fn decorate(&mut self, decorators: Vec<Node<'t>>, function: Option<&str>) {
         for decorator in decorators {
             let Some(expression) = named(decorator).into_iter().next() else {
                 continue;
@@ -2883,18 +1983,14 @@ impl<'t> Analysis<'t> {
             for ty in e.tys {
                 match ty {
                     Ty::Function(g) | Ty::Method(g, _) => {
-                        // The decorator is called with the function.
                         let mut args = vec![Vec::new(); self.funcs[g].params.len().max(1)];
-                        args[0].push(Val::Func(key.clone()));
-                        self.record_call(
-                            Callee::Direct {
-                                key: self.funcs[g].key.clone(),
-                                dynamic: false,
-                            },
-                            args,
-                            site.clone(),
-                            String::new(),
-                        );
+                        args[0].extend(function.map(|key| Val::Func(key.to_string())));
+                        let key = self.funcs[g].key.clone();
+                        let callee = Callee::Direct {
+                            key,
+                            dynamic: false,
+                        };
+                        self.record_call(callee, args, site.clone(), String::new());
                     }
                     Ty::Lib(library, path) if expression.kind() != "call" => {
                         self.library_call(&library, &path, &site);
@@ -2911,6 +2007,15 @@ impl<'t> Analysis<'t> {
                 }
             }
         }
+    }
+
+    fn define_function(&mut self, node: Node<'t>, decorators: Vec<Node<'t>>) {
+        let Some(&f) = self.fn_of_node.get(&(self.file, node.id())) else {
+            // An `@overload`: its decorators still run.
+            return self.decorate(decorators, None);
+        };
+        let key = self.funcs[f].key.clone();
+        self.decorate(decorators, Some(&key));
         let defaults: Vec<(usize, Node<'t>)> = self.funcs[f]
             .params
             .iter()
@@ -2927,38 +2032,16 @@ impl<'t> Analysis<'t> {
     }
 
     fn define_class(&mut self, node: Node<'t>, decorators: Vec<Node<'t>>) {
-        for decorator in decorators {
-            for expression in named(decorator) {
-                let e = self.eval(expression);
-                let site = self.loc(expression);
-                for ty in e.tys {
-                    match ty {
-                        Ty::Function(g) => self.record_call(
-                            Callee::Direct {
-                                key: self.funcs[g].key.clone(),
-                                dynamic: false,
-                            },
-                            Vec::new(),
-                            site.clone(),
-                            String::new(),
-                        ),
-                        Ty::Lib(library, path) if expression.kind() != "call" => {
-                            self.library_call(&library, &path, &site)
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        self.decorate(decorators, None);
         if let Some(superclasses) = field(node, "superclasses") {
             for base in named(superclasses) {
                 self.eval(base);
             }
         }
-        let Some(&c) = self.class_of_node.get(&(self.file, node.id())) else {
-            return;
-        };
-        if let Some(body) = field(node, "body") {
+        if let (Some(&c), Some(body)) = (
+            self.class_of_node.get(&(self.file, node.id())),
+            field(node, "body"),
+        ) {
             self.frames.push(Frame::Class(c));
             self.walk(body);
             self.frames.pop();
@@ -2975,19 +2058,6 @@ impl<'t> Analysis<'t> {
     }
 
     fn add_slot_tys(&mut self, key: &str, tys: Vec<Ty>) {
-        if tys.is_empty() {
-            return;
-        }
-        // Reading the attribute of an unknown object sees what any field of
-        // that name holds, while the name is rare enough.
-        if let Some(field) = key.strip_prefix("F|py:")
-            && !field.starts_with("*?.")
-            && let Some((_, name)) = field.rsplit_once('.')
-            && (field.starts_with("*.") || self.by_name_classes(name))
-        {
-            let any = wild_read_key(name);
-            add_tys(self.slot_tys.entry(any).or_default(), tys.clone());
-        }
         add_tys(self.slot_tys.entry(key.to_string()).or_default(), tys);
     }
 
@@ -3013,9 +2083,6 @@ impl<'t> Analysis<'t> {
                     let class = &self.classes[c];
                     if let Some(&f) = class.methods.get(name) {
                         return self.function_value(f);
-                    }
-                    if let Some(&n) = class.nested.get(name) {
-                        return self.class_value(n);
                     }
                     if class.attrs.contains_key(name) {
                         let key = self.field_key(c, name);
@@ -3270,16 +2337,6 @@ impl<'t> Analysis<'t> {
     // ----- expressions -----------------------------------------------------------
 
     fn eval(&mut self, node: Node<'t>) -> Eval {
-        if self.depth > MAX_DEPTH {
-            return Eval::default();
-        }
-        self.depth += 1;
-        let e = self.eval_kind(node);
-        self.depth -= 1;
-        e
-    }
-
-    fn eval_kind(&mut self, node: Node<'t>) -> Eval {
         match node.kind() {
             "identifier" => {
                 let name = self.text(self.file, node);
@@ -3305,7 +2362,8 @@ impl<'t> Analysis<'t> {
                 for index in fields(node, "subscript") {
                     self.eval(index);
                 }
-                self.elements(&container)
+                // A container stands for what it holds.
+                container
             }
             "parenthesized_expression"
             | "await"
@@ -3313,7 +2371,13 @@ impl<'t> Analysis<'t> {
             | "dictionary_splat"
             | "parenthesized_list_splat"
             | "keyword_argument"
-            | "expression_statement" => {
+            | "expression_statement"
+            | "list"
+            | "tuple"
+            | "set"
+            | "expression_list"
+            | "pattern_list"
+            | "boolean_operator" => {
                 let mut e = Eval::default();
                 for child in named(node) {
                     if node.kind() == "keyword_argument" && Some(child) == field(node, "name") {
@@ -3322,21 +2386,6 @@ impl<'t> Analysis<'t> {
                     e.add(self.eval(child));
                 }
                 e
-            }
-            "list" | "tuple" | "set" | "expression_list" | "pattern_list" => {
-                let kind = match node.kind() {
-                    "list" => "list",
-                    "set" => "set",
-                    _ => "tuple",
-                };
-                let mut items = Eval::default();
-                for child in named(node) {
-                    items.add(self.eval(child));
-                }
-                Eval {
-                    tys: vec![value(kind, items.tys)],
-                    vals: items.vals,
-                }
             }
             "dictionary" => {
                 let mut items = Eval::default();
@@ -3353,10 +2402,7 @@ impl<'t> Analysis<'t> {
                         _ => items.add(self.eval(child)),
                     }
                 }
-                Eval {
-                    tys: vec![value("dict", items.tys)],
-                    vals: items.vals,
-                }
+                items
             }
             "list_comprehension"
             | "set_comprehension"
@@ -3374,13 +2420,6 @@ impl<'t> Analysis<'t> {
                 }
                 e
             }
-            "boolean_operator" => {
-                let mut e = Eval::default();
-                for child in named(node) {
-                    e.add(self.eval(child));
-                }
-                e
-            }
             "binary_operator" => {
                 let left = field(node, "left")
                     .map(|l| self.eval(l))
@@ -3388,16 +2427,10 @@ impl<'t> Analysis<'t> {
                 let right = field(node, "right")
                     .map(|r| self.eval(r))
                     .unwrap_or_default();
-                let plus = field(node, "operator").is_some_and(|o| o.kind() == "+");
-                if plus {
+                if field(node, "operator").is_some_and(|o| o.kind() == "+") {
                     let mut e = left;
                     e.add(right);
                     e
-                } else if left.tys.iter().any(|t| matches!(t, Ty::Value("str", _))) {
-                    Eval {
-                        tys: vec![value("str", Vec::new())],
-                        vals: Vec::new(),
-                    }
                 } else {
                     Eval::default()
                 }
@@ -3414,19 +2447,8 @@ impl<'t> Analysis<'t> {
             }
             "string" | "concatenated_string" => {
                 self.interpolations(node);
-                Eval {
-                    tys: vec![value("str", Vec::new())],
-                    vals: Vec::new(),
-                }
+                Eval::default()
             }
-            "integer" => Eval {
-                tys: vec![value("int", Vec::new())],
-                vals: Vec::new(),
-            },
-            "float" => Eval {
-                tys: vec![value("float", Vec::new())],
-                vals: Vec::new(),
-            },
             "yield" => {
                 let mut e = Eval::default();
                 for child in named(node) {
@@ -3466,20 +2488,6 @@ impl<'t> Analysis<'t> {
         }
     }
 
-    /// What iterating or indexing a container gives.
-    fn elements(&self, container: &Eval) -> Eval {
-        let mut tys = Vec::new();
-        for ty in &container.tys {
-            if let Ty::Value(_, elements) = ty {
-                add_tys(&mut tys, elements.clone());
-            }
-        }
-        Eval {
-            tys,
-            vals: container.vals.clone(),
-        }
-    }
-
     fn comprehension(&mut self, node: Node<'t>) -> Eval {
         for child in named(node) {
             match child.kind() {
@@ -3487,7 +2495,7 @@ impl<'t> Analysis<'t> {
                     let mut items = Eval::default();
                     for right in fields(child, "right") {
                         let e = self.eval(right);
-                        items.add(self.elements(&e));
+                        items.add(e);
                     }
                     if let Some(left) = field(child, "left") {
                         self.assign(left, &items);
@@ -3501,7 +2509,7 @@ impl<'t> Analysis<'t> {
                 _ => {}
             }
         }
-        let body = match field(node, "body") {
+        match field(node, "body") {
             Some(body) if body.kind() == "pair" => {
                 if let Some(key) = field(body, "key") {
                     self.eval(key);
@@ -3512,15 +2520,6 @@ impl<'t> Analysis<'t> {
             }
             Some(body) => self.eval(body),
             None => Eval::default(),
-        };
-        let kind = match node.kind() {
-            "set_comprehension" => "set",
-            "dictionary_comprehension" => "dict",
-            _ => "list",
-        };
-        Eval {
-            tys: vec![value(kind, body.tys)],
-            vals: body.vals,
         }
     }
 
@@ -3555,22 +2554,11 @@ impl<'t> Analysis<'t> {
             let signature = field(node, "parameters")
                 .map(|p| collapse(self.text(self.file, p)))
                 .unwrap_or_default();
+            let signature = format!("lambda {signature}").trim_end().to_string();
+            let qualified = format!("λ@{file_name}:{}", loc.line);
             self.facts.functions.push(FnFact {
-                key: key.clone(),
-                name: "λ".to_string(),
-                qualified: format!("λ@{file_name}:{}", loc.line),
-                signature: format!("lambda {signature}").trim_end().to_string(),
-                kind: FnKind::Lambda,
-                loc: loc.clone(),
-                is_definition: true,
-                in_interface: false,
-                external_linkage: false,
-                access: Access::None,
-                in_detail_namespace: false,
-                is_virtual: false,
                 enclosing: Some(enclosing),
-                body: None,
-                recovered: false,
+                ..fn_fact(&key, "λ", &qualified, &signature, FnKind::Lambda, &loc)
             });
             for (i, (name, _, param_loc)) in params.iter().enumerate() {
                 self.declare_slot(SlotFact {
@@ -3632,101 +2620,11 @@ impl<'t> Analysis<'t> {
 
     /// The attribute `name` of a value.
     fn attribute_of(&mut self, receiver: &Eval, name: &str, site: Option<Node<'t>>) -> Eval {
-        if receiver.tys.is_empty() {
-            let loc = site.map(|n| self.loc(n));
-            return self.attribute_by_name(name, loc);
-        }
         let mut e = Eval::default();
         for ty in receiver.tys.clone() {
             e.add(self.member(&ty, name, site));
         }
         e
-    }
-
-    /// `name` of an object of unknown class: any attribute of that name.
-    /// One slot stands for all of them ([`Analysis::wire_wild_attributes`]
-    /// connects it to every field of that name once), so a common name
-    /// costs one flow per read, not one per read and class.
-    fn attribute_by_name(&mut self, name: &str, site: Option<Loc>) -> Eval {
-        if !self.attr_classes.contains_key(name) && !self.wild_attrs.contains_key(name) {
-            return Eval::default();
-        }
-        self.wild_reads.insert(name.to_string());
-        let key = wild_read_key(name);
-        let loc = site.unwrap_or_else(|| Loc {
-            file: self.files[self.file].relative.clone(),
-            line: 1,
-            column: 1,
-        });
-        self.declare_slot(SlotFact {
-            key: key.clone(),
-            name: format!("*.{name}"),
-            kind: SlotKindFact::Field,
-            loc,
-            owner: None,
-        });
-        self.slot_eval(&key)
-    }
-
-    /// Whether few enough classes have an attribute `name` for an unknown
-    /// object's `name` to be one of theirs.
-    fn by_name_classes(&self, name: &str) -> bool {
-        self.attr_classes
-            .get(name)
-            .is_none_or(|classes| classes.len() <= MAX_BY_NAME)
-    }
-
-    /// Connects the slots of attributes used on objects of unknown class to
-    /// the fields of that name: what is stored through an unknown object
-    /// may land in any of them, and reading through one sees all of them.
-    fn wire_wild_attributes(&mut self) {
-        let mut by_name: HashMap<String, Vec<ClassId>> = self.attr_classes.clone();
-        let mut extra: Vec<(ClassId, String)> = self.extra_attrs.iter().cloned().collect();
-        extra.sort();
-        for (c, name) in extra {
-            let classes = by_name.entry(name).or_default();
-            if !classes.contains(&c) {
-                classes.push(c);
-            }
-        }
-        let mut names: Vec<String> = self
-            .wild_attrs
-            .keys()
-            .chain(&self.wild_reads)
-            .cloned()
-            .collect();
-        names.sort();
-        names.dedup();
-        for name in names {
-            let stored = format!("F|py:*.{name}");
-            let read = wild_read_key(&name);
-            let written = self.wild_attrs.get(&name).cloned();
-            let readable = self.wild_reads.contains(&name);
-            let mut classes = by_name.get(&name).cloned().unwrap_or_default();
-            if classes.len() > MAX_BY_NAME {
-                // Too common to say which object it is.
-                classes.clear();
-            }
-            for c in classes {
-                let field = self.declare_field(c, &name);
-                let loc = self.classes[c]
-                    .attrs
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_else(|| self.classes[c].loc.clone());
-                if written.is_some() {
-                    self.flow(&field, vec![Val::Slot(stored.clone())], &loc);
-                }
-                if readable {
-                    self.flow(&read, vec![Val::Slot(field)], &loc);
-                }
-            }
-            if let Some(loc) = written
-                && readable
-            {
-                self.flow(&read, vec![Val::Slot(stored)], &loc);
-            }
-        }
     }
 
     fn member(&mut self, ty: &Ty, name: &str, site: Option<Node<'t>>) -> Eval {
@@ -3744,156 +2642,86 @@ impl<'t> Analysis<'t> {
                     None => Eval::default(),
                 }
             }
-            Ty::Class(c) => {
-                let c = *c;
-                if let Some(f) = self.find_method(c, name) {
-                    let func = &self.funcs[f];
-                    let ty = if func.is_static {
-                        Ty::Function(f)
-                    } else if func.is_classmethod {
-                        Ty::Method(f, false)
-                    } else if func.is_property {
-                        return Eval::default();
-                    } else {
-                        Ty::Unbound(f)
-                    };
-                    return Eval {
-                        tys: vec![ty],
-                        vals: vec![Val::Func(func.key.clone())],
-                    };
-                }
-                if let Some(n) = self.nested_class(c, name) {
-                    return self.class_value(n);
-                }
-                if let Some(owner) = self.attr_owner(c, name) {
-                    let key = self.declare_field(owner, name);
-                    return self.slot_eval(&key);
-                }
-                match self.lib_bases(c).into_iter().next() {
-                    Some((library, path)) => one(Ty::LibValue(library, format!("{path}.{name}"))),
-                    None => Eval::default(),
-                }
-            }
-            Ty::Instance(c) => {
-                let c = *c;
-                if let Some(f) = self.find_method(c, name) {
-                    let func = &self.funcs[f];
-                    if func.is_property {
-                        // Reading a property calls it.
-                        let key = func.key.clone();
-                        if let Some(site) = site {
-                            let loc = self.loc(site);
-                            self.record_call(
-                                Callee::Direct {
-                                    key: key.clone(),
-                                    dynamic: true,
-                                },
-                                Vec::new(),
-                                loc,
-                                String::new(),
-                            );
+            &Ty::Class(c) | &Ty::Instance(c) => {
+                let instance = matches!(ty, Ty::Instance(_));
+                let Some(f) = self.find_method(c, name) else {
+                    return match self.attr_owner(c, name) {
+                        Some(owner) => {
+                            let key = self.declare_field(owner, name);
+                            self.slot_eval(&key)
                         }
-                        return Eval {
-                            tys: self
-                                .slot_tys
-                                .get(&format!("R|{key}"))
-                                .cloned()
-                                .unwrap_or_default(),
-                            vals: vec![Val::Slot(format!("R|{key}"))],
-                        };
-                    }
-                    let ty = if func.is_static {
-                        Ty::Function(f)
-                    } else {
-                        Ty::Method(f, !func.is_classmethod)
+                        None => Eval::default(),
                     };
-                    let mut vals = vec![Val::Func(func.key.clone())];
+                };
+                let func = &self.funcs[f];
+                let key = func.key.clone();
+                if func.is_property {
+                    // Reading a property calls it.
+                    if let (true, Some(site)) = (instance, site) {
+                        let loc = self.loc(site);
+                        let callee = Callee::Direct {
+                            key: key.clone(),
+                            dynamic: true,
+                        };
+                        self.record_call(callee, Vec::new(), loc, String::new());
+                    }
+                    return if instance {
+                        self.slot_eval(&format!("R|{key}"))
+                    } else {
+                        Eval::default()
+                    };
+                }
+                let ty = if func.is_static {
+                    Ty::Function(f)
+                } else if func.is_classmethod {
+                    Ty::Method(f, false)
+                } else if instance {
+                    Ty::Method(f, true)
+                } else {
+                    Ty::Unbound(f)
+                };
+                let mut vals = vec![Val::Func(key)];
+                if instance {
+                    // Overrides in subclasses of the object's class.
                     for &o in self.overriders.get(&f).into_iter().flatten() {
-                        if self.classes[self.funcs[o].class.unwrap_or(c)]
-                            .mro
-                            .contains(&c)
-                        {
+                        let class = self.funcs[o].class.unwrap_or(c);
+                        if self.classes[class].mro.contains(&c) {
                             vals.push(Val::Func(self.funcs[o].key.clone()));
                         }
                     }
-                    return Eval {
-                        tys: vec![ty],
-                        vals,
-                    };
                 }
-                if let Some(owner) = self.attr_owner(c, name) {
-                    let key = self.declare_field(owner, name);
-                    return self.slot_eval(&key);
+                Eval {
+                    tys: vec![ty],
+                    vals,
                 }
-                if let Some((library, path)) = self.lib_bases(c).into_iter().next() {
-                    return one(Ty::LibValue(library, format!("{path}.{name}")));
-                }
-                let below: Vec<FnId> = self
-                    .subclasses
-                    .get(&c)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|&s| self.classes[s].methods.get(name).copied())
-                    .collect();
-                if !below.is_empty() {
-                    let vals = below
-                        .iter()
-                        .map(|&f| Val::Func(self.funcs[f].key.clone()))
-                        .collect();
-                    return Eval {
-                        tys: vec![Ty::Methods(below)],
-                        vals,
-                    };
-                }
-                if let Some(n) = self.nested_class(c, name) {
-                    return self.class_value(n);
-                }
-                Eval::default()
             }
             Ty::Super(c, instance) => {
                 let mro = self.classes[*c].mro.clone();
-                for &k in &mro[1..] {
-                    if let Some(&f) = self.classes[k].methods.get(name) {
-                        let func = &self.funcs[f];
-                        let ty = if func.is_static || !*instance && !func.is_classmethod {
-                            Ty::Function(f)
-                        } else {
-                            Ty::Method(f, false)
-                        };
-                        return Eval {
-                            tys: vec![ty],
-                            vals: vec![Val::Func(func.key.clone())],
-                        };
-                    }
-                }
-                match self.lib_bases(*c).into_iter().next() {
-                    Some((library, path)) => one(Ty::LibValue(library, format!("{path}.{name}"))),
-                    None => Eval::default(),
+                let Some(f) = mro[1..]
+                    .iter()
+                    .find_map(|&k| self.classes[k].methods.get(name).copied())
+                else {
+                    return Eval::default();
+                };
+                let func = &self.funcs[f];
+                let ty = if func.is_static || !*instance && !func.is_classmethod {
+                    Ty::Function(f)
+                } else {
+                    Ty::Method(f, false)
+                };
+                Eval {
+                    tys: vec![ty],
+                    vals: vec![Val::Func(func.key.clone())],
                 }
             }
             Ty::Lib(library, path) => one(Ty::Lib(library.clone(), format!("{path}.{name}"))),
             Ty::LibValue(library, path) => {
                 one(Ty::LibValue(library.clone(), format!("{path}.{name}")))
             }
-            Ty::Builtin(builtin) => match value_type(builtin) {
-                Some(kind) => one(Ty::ValueMethod(kind, name.to_string())),
-                None => Eval::default(),
-            },
-            Ty::Value(kind, _) => one(Ty::ValueMethod(kind, name.to_string())),
-            Ty::Function(_)
-            | Ty::Unbound(_)
-            | Ty::Method(..)
-            | Ty::Methods(_)
-            | Ty::ValueMethod(..)
-            | Ty::Callable => Eval::default(),
+            Ty::Function(_) | Ty::Unbound(_) | Ty::Method(..) | Ty::Builtin(_) | Ty::Callable => {
+                Eval::default()
+            }
         }
-    }
-
-    fn nested_class(&self, c: ClassId, name: &str) -> Option<ClassId> {
-        self.classes[c]
-            .mro
-            .iter()
-            .find_map(|&k| self.classes[k].nested.get(name).copied())
     }
 
     // ----- assignment -------------------------------------------------------------
@@ -3942,13 +2770,8 @@ impl<'t> Analysis<'t> {
             | "list"
             | "expression_list"
             | "parenthesized_expression" => {
-                let unpacked = if e.tys.iter().any(|t| matches!(t, Ty::Value(..))) {
-                    self.elements(e)
-                } else {
-                    e.clone()
-                };
                 for child in named(target) {
-                    self.assign(child, &unpacked);
+                    self.assign(child, e);
                 }
             }
             "list_splat_pattern" | "list_splat" | "as_pattern_target" => {
@@ -3980,22 +2803,6 @@ impl<'t> Analysis<'t> {
                 Ty::Module(m) => out.push(self.declare_global(*m, name, site)),
                 _ => {}
             }
-        }
-        if receiver.tys.is_empty() {
-            // Reaches the fields of that name through
-            // [`Analysis::wire_wild_attributes`].
-            self.wild_attrs
-                .entry(name.to_string())
-                .or_insert_with(|| site.clone());
-            let key = format!("F|py:*.{name}");
-            self.declare_slot(SlotFact {
-                key: key.clone(),
-                name: format!("*.{name}"),
-                kind: SlotKindFact::Field,
-                loc: site.clone(),
-                owner: None,
-            });
-            out.push(key);
         }
         out.dedup();
         out
@@ -4052,7 +2859,7 @@ impl<'t> Analysis<'t> {
             let receiver = self.eval(object);
             let name = self.text(self.file, attribute);
             if receiver.tys.is_empty() {
-                return self.unknown_method_call(node, &receiver, name, &args, site);
+                return self.unknown_method_call(&receiver, name, &args, site);
             }
             let callee = self.attribute_of(&receiver, name, Some(attribute));
             return self.call_value(node, callee, Some(&receiver), &args, site);
@@ -4061,44 +2868,28 @@ impl<'t> Analysis<'t> {
         self.call_value(node, callee, None, &args, site)
     }
 
+    /// `super()`: the bases of the class of the method around.
     fn super_call(&mut self, args: &Args<'t>) -> Eval {
-        let explicit = args.positional.first().map(|&a| self.eval(a));
-        for &a in args.positional.iter().skip(1) {
+        for &a in &args.positional {
             self.eval(a);
         }
-        let class = match explicit.and_then(|e| {
-            e.tys.into_iter().find_map(|t| match t {
-                Ty::Class(c) => Some(c),
-                _ => None,
-            })
-        }) {
-            Some(c) => Some((c, true)),
-            None => self.current_function().and_then(|f| {
-                let func = &self.funcs[f];
-                let mut owner = Some(f);
-                while let Some(o) = owner {
-                    if let Some(c) = self.funcs[o].class {
-                        return Some((c, !self.funcs[o].is_classmethod));
-                    }
-                    owner = self.funcs[o].enclosing;
-                }
-                let _ = func;
-                None
-            }),
-        };
-        match class {
-            Some((c, instance)) => Eval {
-                tys: vec![Ty::Super(c, instance)],
-                vals: Vec::new(),
-            },
-            None => Eval::default(),
+        let mut owner = self.current_function();
+        while let Some(f) = owner {
+            if let Some(c) = self.funcs[f].class {
+                let ty = Ty::Super(c, !self.funcs[f].is_classmethod);
+                return Eval {
+                    tys: vec![ty],
+                    vals: Vec::new(),
+                };
+            }
+            owner = self.funcs[f].enclosing;
         }
+        Eval::default()
     }
 
     /// `x.name(…)` with nothing known about `x`.
     fn unknown_method_call(
         &mut self,
-        node: Node<'t>,
         receiver: &Eval,
         name: &str,
         args: &Args<'t>,
@@ -4106,25 +2897,15 @@ impl<'t> Analysis<'t> {
     ) -> Eval {
         let (positional, keywords) = self.eval_args(args);
         let mut result = Eval::default();
-        // `d.items()`: most likely a dict, not a function stored in a field.
-        let held = if VALUE_METHODS.contains(&name) || is_dunder(name) {
-            Eval::default()
-        } else {
-            self.attribute_by_name(name, Some(site.clone()))
-        };
         let candidates: Vec<FnId> = match self.methods_by_name.get(name) {
+            // A name many classes define (`get`, `close`) says nothing.
             Some(methods)
-                if methods.len() <= MAX_BY_NAME
-                    && !VALUE_METHODS.contains(&name)
-                    && !is_dunder(name) =>
+                if methods.len() <= 8 && !listed(VALUE_METHODS, name) && !is_dunder(name) =>
             {
                 methods.clone()
             }
             _ => Vec::new(),
         };
-        if !held.vals.is_empty() {
-            result.add(self.indirect(node, held.vals, &positional, &keywords, site.clone()));
-        }
         if !candidates.is_empty() {
             let keys: Vec<String> = candidates
                 .iter()
@@ -4136,7 +2917,7 @@ impl<'t> Analysis<'t> {
             let args = flat_args(&positional, &keywords);
             self.record_call(Callee::Candidates { keys }, args, site, String::new());
         } else if result.is_empty() {
-            if INSERTS.contains(&name) {
+            if listed(INSERTS, name) {
                 // Most likely a container: what goes in comes out of it.
                 let mut values = Vec::new();
                 for e in positional.iter().chain(keywords.iter().map(|(_, e)| e)) {
@@ -4146,10 +2927,10 @@ impl<'t> Analysis<'t> {
                     self.mark_out_parameter(&slot);
                     self.flow(&slot, values.clone(), &site);
                 }
-            } else if GETTERS.contains(&name) {
+            } else if listed(GETTERS, name) {
                 result.vals.extend(receiver.vals.clone());
             }
-            if self.record && !VALUE_METHODS.contains(&name) {
+            if self.record && !listed(VALUE_METHODS, name) {
                 self.facts.unresolved_calls += 1;
             }
         }
@@ -4178,23 +2959,13 @@ impl<'t> Analysis<'t> {
         let project = callee.tys.iter().any(|t| {
             matches!(
                 t,
-                Ty::Function(_)
-                    | Ty::Unbound(_)
-                    | Ty::Method(..)
-                    | Ty::Methods(_)
-                    | Ty::Class(_)
-                    | Ty::Instance(_)
+                Ty::Function(_) | Ty::Unbound(_) | Ty::Method(..) | Ty::Class(_) | Ty::Instance(_)
             )
         });
         let library: Vec<Ty> = callee
             .tys
             .iter()
-            .filter(|t| {
-                matches!(
-                    t,
-                    Ty::Lib(..) | Ty::LibValue(..) | Ty::Builtin(_) | Ty::ValueMethod(..)
-                )
-            })
+            .filter(|t| matches!(t, Ty::Lib(..) | Ty::LibValue(..) | Ty::Builtin(_)))
             .cloned()
             .collect();
         if !library.is_empty() && !project && !holder {
@@ -4236,19 +3007,6 @@ impl<'t> Analysis<'t> {
                 }
                 Ty::Method(f, dynamic) => {
                     result.add(self.direct(*f, *dynamic, &positional, &keywords, false, &site))
-                }
-                Ty::Methods(fs) => {
-                    let keys: Vec<String> = fs.iter().map(|&f| self.funcs[f].key.clone()).collect();
-                    for key in &keys {
-                        result.add(self.slot_eval(&format!("R|{key}")));
-                    }
-                    let args = flat_args(&positional, &keywords);
-                    self.record_call(
-                        Callee::Candidates { keys },
-                        args,
-                        site.clone(),
-                        String::new(),
-                    );
                 }
                 Ty::Class(c) => result.add(self.construct(*c, &positional, &keywords, &site)),
                 Ty::Instance(c) => {
@@ -4301,8 +3059,6 @@ impl<'t> Analysis<'t> {
     ) -> Eval {
         if let Some(init) = self.find_method(c, "__init__") {
             self.direct(init, false, positional, keywords, false, site);
-        } else if let Some((library, path)) = self.lib_bases(c).into_iter().next() {
-            self.library_call(&library, &path, site);
         }
         Eval {
             tys: vec![Ty::Instance(c)],
@@ -4380,50 +3136,28 @@ impl<'t> Analysis<'t> {
         args: &Args<'t>,
         site: &Loc,
     ) -> Eval {
-        let mut wrapper = false;
-        let mut calling = false;
-        let mut insert = false;
-        let mut getter = false;
-        let mut result = Eval::default();
+        let (mut wrapper, mut calling, mut insert, mut getter) = (false, false, false, false);
         for ty in callees {
             let (library, function) = library_function(ty);
             self.library_call(&library, &function, site);
             let name = last_segment(&function);
+            wrapper |= listed(WRAPPERS, name);
             match ty {
-                Ty::Lib(..) => {
-                    wrapper |= WRAPPERS.contains(&name);
-                    calling |= !WRAPPERS.contains(&name);
-                    if library == "std" && value_type(name).is_some() {
-                        wrapper = true;
-                    }
-                }
+                Ty::Lib(..) => calling |= !listed(WRAPPERS, name),
                 Ty::LibValue(..) => {
-                    let std_container = library == "std";
-                    insert |= std_container && INSERTS.contains(&name);
-                    getter |= std_container && GETTERS.contains(&name);
-                    wrapper |= WRAPPERS.contains(&name);
-                    calling |= !(insert || getter || WRAPPERS.contains(&name));
+                    insert |= library == "std" && listed(INSERTS, name);
+                    getter |= library == "std" && listed(GETTERS, name);
+                    calling |= !(insert || getter || listed(WRAPPERS, name));
                 }
-                Ty::Builtin(builtin) => {
-                    wrapper |= WRAPPERS.contains(&builtin.as_str());
-                    calling |= matches!(builtin.as_str(), "map" | "filter");
-                }
-                Ty::ValueMethod(_, method) => {
-                    insert |= INSERTS.contains(&method.as_str());
-                    getter |= GETTERS.contains(&method.as_str());
-                }
+                Ty::Builtin(builtin) => calling |= matches!(builtin.as_str(), "map" | "filter"),
                 _ => {}
             }
         }
+        let mut result = Eval::default();
         let mut handed = Vec::new();
-        let arguments: Vec<(Option<&str>, Node<'t>)> = args
-            .positional
-            .iter()
-            .map(|&a| (None, a))
-            .chain(args.keywords.iter().map(|(n, a)| (Some(n.as_str()), *a)))
-            .collect();
-        let mut element_tys = Vec::new();
-        for (keyword, argument) in arguments {
+        let arguments = args.positional.iter().map(|&a| (None, a));
+        let keywords = args.keywords.iter().map(|(n, a)| (Some(n.as_str()), *a));
+        for (keyword, argument) in arguments.chain(keywords).collect::<Vec<_>>() {
             let calls_it = keyword == Some("key") || (calling && !wrapper);
             if calls_it && argument.kind() == "lambda" {
                 let e = self.folded(argument);
@@ -4433,34 +3167,32 @@ impl<'t> Analysis<'t> {
             let e = self.eval(argument);
             if calls_it {
                 self.handed_to_library(argument, &e);
-                continue;
-            }
-            if wrapper {
-                add_tys(&mut element_tys, self.elements(&e).tys);
+            } else if wrapper {
                 result.add(e);
-                continue;
+            } else {
+                handed.extend(e.vals.clone());
+                if getter {
+                    result.vals.extend(e.vals);
+                }
             }
-            handed.extend(e.vals.clone());
+        }
+        if let Some(receiver) = receiver {
+            if insert {
+                for slot in receiver.slots() {
+                    self.mark_out_parameter(&slot);
+                    self.flow(&slot, handed.clone(), site);
+                }
+            }
             if getter {
-                result.vals.extend(e.vals);
+                result.vals.extend(receiver.vals.clone());
             }
-        }
-        if insert && let Some(receiver) = receiver {
-            for slot in receiver.slots() {
-                self.mark_out_parameter(&slot);
-                self.flow(&slot, handed.clone(), site);
-            }
-        }
-        if getter && let Some(receiver) = receiver {
-            let held = self.elements(receiver);
-            result.vals.extend(held.vals);
-            add_tys(&mut result.tys, held.tys);
         }
         for ty in callees {
             match ty {
+                // Calling a library class makes an object of it.
                 Ty::Lib(library, path) => {
-                    let instance = last_segment(path).starts_with(|c: char| c.is_ascii_uppercase());
-                    let path = if instance {
+                    let class = last_segment(path).starts_with(|c: char| c.is_ascii_uppercase());
+                    let path = if class {
                         path.clone()
                     } else {
                         format!("{path}()")
@@ -4468,28 +3200,8 @@ impl<'t> Analysis<'t> {
                     add_tys(&mut result.tys, vec![Ty::LibValue(library.clone(), path)]);
                 }
                 Ty::LibValue(library, path) if !getter && !insert => {
-                    add_tys(
-                        &mut result.tys,
-                        vec![Ty::LibValue(library.clone(), format!("{path}()"))],
-                    );
-                }
-                Ty::Builtin(builtin) => {
-                    if let Some(kind) = value_type(builtin) {
-                        add_tys(&mut result.tys, vec![value(kind, element_tys.clone())]);
-                    } else if matches!(builtin.as_str(), "sorted" | "reversed" | "list") {
-                        add_tys(&mut result.tys, vec![value("list", element_tys.clone())]);
-                    } else if matches!(builtin.as_str(), "next" | "iter") {
-                        add_tys(&mut result.tys, element_tys.clone());
-                    }
-                }
-                Ty::ValueMethod(kind, method) => {
-                    if matches!(method.as_str(), "values" | "items" | "keys" | "copy") {
-                        let held = receiver.map(|r| self.elements(r).tys).unwrap_or_default();
-                        let kind = if method == "copy" { *kind } else { "list" };
-                        add_tys(&mut result.tys, vec![value(kind, held)]);
-                    } else if *kind == "str" || matches!(method.as_str(), "split" | "join") {
-                        add_tys(&mut result.tys, vec![value("str", Vec::new())]);
-                    }
+                    let value = Ty::LibValue(library.clone(), format!("{path}()"));
+                    add_tys(&mut result.tys, vec![value]);
                 }
                 _ => {}
             }
@@ -4502,36 +3214,27 @@ impl<'t> Analysis<'t> {
     /// variable make an indirect call.
     fn handed_to_library(&mut self, argument: Node<'t>, e: &Eval) {
         let site = self.loc(argument);
-        let holder = e.vals.iter().any(|v| matches!(v, Val::Slot(_)));
-        // Only what may be a function: a value passed along to a library is
-        // mostly data.
-        let callable = e.vals.iter().any(|v| matches!(v, Val::Func(_)))
-            || e.tys.iter().any(|t| {
-                matches!(
-                    t,
-                    Ty::Function(_)
-                        | Ty::Unbound(_)
-                        | Ty::Method(..)
-                        | Ty::Methods(_)
-                        | Ty::Callable
-                )
-            });
-        if holder && callable {
-            let text = elide(&collapse(self.text(self.file, argument)), 80);
-            self.record_call(
-                Callee::Indirect {
+        if e.vals.iter().any(|v| matches!(v, Val::Slot(_))) {
+            // Only what may be a function: a value passed along is mostly data.
+            let callable = e.vals.iter().any(|v| matches!(v, Val::Func(_)))
+                || e.tys.iter().any(|t| {
+                    matches!(
+                        t,
+                        Ty::Function(_) | Ty::Unbound(_) | Ty::Method(..) | Ty::Callable
+                    )
+                });
+            if callable {
+                let text = elide(&collapse(self.text(self.file, argument)), 80);
+                let kind = IndirectKind::Callable;
+                let callee = Callee::Indirect {
                     through: e.vals.clone(),
-                    kind: IndirectKind::Callable,
-                },
-                Vec::new(),
-                site,
-                text,
-            );
+                    kind,
+                };
+                self.record_call(callee, Vec::new(), site, text);
+            }
             return;
         }
-        if holder {
-            return;
-        }
+        let mut called: Vec<(String, bool)> = Vec::new();
         for ty in &e.tys {
             let (f, dynamic) = match ty {
                 Ty::Function(f) | Ty::Unbound(f) => (*f, false),
@@ -4542,28 +3245,18 @@ impl<'t> Analysis<'t> {
                 },
                 _ => continue,
             };
-            let key = self.funcs[f].key.clone();
-            self.record_call(
-                Callee::Direct { key, dynamic },
-                Vec::new(),
-                site.clone(),
-                String::new(),
-            );
+            called.push((self.funcs[f].key.clone(), dynamic));
         }
         for v in &e.vals {
             if let Val::Func(key) = v
                 && key.contains("@λ")
             {
-                self.record_call(
-                    Callee::Direct {
-                        key: key.clone(),
-                        dynamic: false,
-                    },
-                    Vec::new(),
-                    site.clone(),
-                    String::new(),
-                );
+                called.push((key.clone(), false));
             }
+        }
+        for (key, dynamic) in called {
+            let callee = Callee::Direct { key, dynamic };
+            self.record_call(callee, Vec::new(), site.clone(), String::new());
         }
     }
 
@@ -4644,21 +3337,19 @@ impl<'t> Analysis<'t> {
         let mut functions = Vec::new();
         for func in &self.funcs {
             functions.push(FnFact {
-                key: func.key.clone(),
-                name: func.name.clone(),
-                qualified: func.qualified.clone(),
-                signature: func.signature.clone(),
-                kind: func.kind,
-                loc: func.loc.clone(),
                 is_definition: !func.is_abstract,
                 in_interface: func.public,
                 external_linkage: true,
-                access: Access::None,
-                in_detail_namespace: false,
                 is_virtual: func.is_virtual,
                 enclosing: func.enclosing.map(|e| self.funcs[e].key.clone()),
-                body: None,
-                recovered: false,
+                ..fn_fact(
+                    &func.key,
+                    &func.name,
+                    &func.qualified,
+                    &func.signature,
+                    func.kind,
+                    &func.loc,
+                )
             });
         }
         let lambdas_in: HashSet<String> = self
@@ -4671,27 +3362,19 @@ impl<'t> Analysis<'t> {
             if !self.used_inits.contains(&id) && !lambdas_in.contains(&file.init_key) {
                 continue;
             }
-            functions.push(FnFact {
-                key: file.init_key.clone(),
-                name: "[module code]".to_string(),
-                qualified: format!("[module code] {}", file.dotted),
-                signature: format!("[module code] {}", file.relative),
-                kind: FnKind::StaticInit,
-                loc: Loc {
-                    file: file.relative.clone(),
-                    line: 1,
-                    column: 1,
-                },
-                is_definition: true,
-                in_interface: false,
-                external_linkage: false,
-                access: Access::None,
-                in_detail_namespace: false,
-                is_virtual: false,
-                enclosing: None,
-                body: None,
-                recovered: false,
-            });
+            let loc = Loc {
+                file: file.relative.clone(),
+                line: 1,
+                column: 1,
+            };
+            functions.push(fn_fact(
+                &file.init_key,
+                "[module code]",
+                &format!("[module code] {}", file.dotted),
+                &format!("[module code] {}", file.relative),
+                FnKind::StaticInit,
+                &loc,
+            ));
         }
         functions.append(&mut self.facts.functions);
         self.facts.functions = functions;
@@ -4717,6 +3400,34 @@ struct Args<'t> {
     keywords: Vec<(String, Node<'t>)>,
 }
 
+/// A function fact with the defaults of a Python definition.
+fn fn_fact(
+    key: &str,
+    name: &str,
+    qualified: &str,
+    signature: &str,
+    kind: FnKind,
+    loc: &Loc,
+) -> FnFact {
+    FnFact {
+        key: key.to_string(),
+        name: name.to_string(),
+        qualified: qualified.to_string(),
+        signature: signature.to_string(),
+        kind,
+        loc: loc.clone(),
+        is_definition: true,
+        in_interface: false,
+        external_linkage: false,
+        access: Access::None,
+        in_detail_namespace: false,
+        is_virtual: false,
+        enclosing: None,
+        body: None,
+        recovered: false,
+    }
+}
+
 /// Argument values by position, keywords after.
 fn flat_args(positional: &[Eval], keywords: &[(String, Eval)]) -> Vec<Vec<Val>> {
     positional
@@ -4731,7 +3442,6 @@ fn library_function(ty: &Ty) -> (String, String) {
     match ty {
         Ty::Lib(library, path) | Ty::LibValue(library, path) => (library.clone(), path.clone()),
         Ty::Builtin(name) => ("std".to_string(), name.clone()),
-        Ty::ValueMethod(kind, method) => ("std".to_string(), format!("{kind}.{method}")),
         _ => ("std".to_string(), String::new()),
     }
 }
@@ -4742,38 +3452,9 @@ fn instances(tys: Vec<Ty>) -> Vec<Ty> {
         .filter_map(|t| match t {
             Ty::Class(c) => Some(Ty::Instance(c)),
             Ty::Lib(library, path) => Some(Ty::LibValue(library, path)),
-            Ty::Builtin(name) => value_type(&name).map(|k| value(k, Vec::new())),
             _ => None,
         })
         .collect()
-}
-
-fn is_sequence(kind: &str) -> bool {
-    matches!(
-        kind,
-        "pattern_list" | "tuple_pattern" | "list_pattern" | "tuple" | "list" | "expression_list"
-    )
-}
-
-/// `a, b[c, d], e` → `a`, `b[c, d]`, `e`.
-fn split_top_level(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0;
-    let mut start = 0;
-    for (i, c) in text.char_indices() {
-        match c {
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(text[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(text[start..].trim());
-    out.retain(|p| !p.is_empty());
-    out
 }
 
 /// `pantry.kitchen.Stove.heat` → `Stove.heat`.
@@ -4802,9 +3483,4 @@ fn first_error(root: Node) -> Option<(Node, bool)> {
         }
     }
     None
-}
-
-/// The slot standing for attribute `name` of any object.
-fn wild_read_key(name: &str) -> String {
-    format!("F|py:*?.{name}")
 }

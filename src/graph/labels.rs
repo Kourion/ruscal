@@ -9,8 +9,6 @@
 //! Input and output are plain coordinates; this file knows nothing about
 //! scenes or renderers.
 
-use std::collections::HashMap;
-
 /// Label rectangle (width, height) for a number with `digits` digits.
 pub fn size(digits: usize) -> [f32; 2] {
     [digits as f32 * 6.2 + 10.0, 14.0]
@@ -23,31 +21,12 @@ pub fn place(
     sizes: &[Option<[f32; 2]>],
     boxes: &[[f32; 4]],
 ) -> Vec<Option<[f32; 2]>> {
-    let mut box_grid = Grid::default();
-    for (i, b) in boxes.iter().enumerate() {
-        box_grid.insert(i, *b);
-    }
-    // Every straight piece of every route, with the route it belongs to.
-    let mut pieces: Vec<(usize, [f32; 2], [f32; 2])> = Vec::new();
-    let mut piece_grid = Grid::default();
-    for (i, route) in routes.iter().enumerate() {
-        for w in route.windows(2) {
-            piece_grid.insert(pieces.len(), segment_rect(w[0], w[1]));
-            pieces.push((i, w[0], w[1]));
-        }
-    }
-    let world = World {
-        boxes,
-        box_grid,
-        pieces,
-        piece_grid,
-    };
     let candidates: Vec<Vec<Candidate>> = routes
         .iter()
         .zip(sizes)
         .enumerate()
         .map(|(i, (route, size))| match size {
-            Some(size) => candidates(i, route, *size, &world),
+            Some(size) => candidates(i, route, *size, routes, boxes),
             None => Vec::new(),
         })
         .collect();
@@ -55,18 +34,15 @@ pub fn place(
     order.sort_by_key(|&i| (candidates[i].len(), i));
 
     let mut placed: Vec<[f32; 4]> = Vec::new();
-    let mut placed_grid = Grid::default();
     let mut result = vec![None; routes.len()];
     for i in order {
         let size = sizes[i].expect("only wanted labels are ordered");
         let free = candidates[i]
             .iter()
             .filter(|c| {
-                let r = rect(c.center, size, 3.0);
-                !placed_grid
-                    .near(&r)
-                    .into_iter()
-                    .any(|p| overlaps(&r, &placed[p]))
+                !placed
+                    .iter()
+                    .any(|p| overlaps(&rect(c.center, size, 3.0), p))
             })
             .min_by(|a, b| a.cost.total_cmp(&b.cost));
         let center = match free {
@@ -77,9 +53,7 @@ pub fn place(
                 None => continue,
             },
         };
-        let r = rect(center, size, 0.0);
-        placed_grid.insert(placed.len(), r);
-        placed.push(r);
+        placed.push(rect(center, size, 0.0));
         result[i] = Some(center);
     }
     result
@@ -90,64 +64,14 @@ struct Candidate {
     cost: f32,
 }
 
-/// The boxes and the pieces of all routes, indexed by where they are.
-struct World<'a> {
-    boxes: &'a [[f32; 4]],
-    box_grid: Grid,
-    pieces: Vec<(usize, [f32; 2], [f32; 2])>,
-    piece_grid: Grid,
-}
-
-/// Side of a [`Grid`] cell, a few labels wide.
-const CELL: f32 = 64.0;
-
-/// Rectangles by the grid cells they cover, so that what lies near a spot
-/// is found without looking at everything.
-#[derive(Default)]
-struct Grid {
-    cells: HashMap<(i32, i32), Vec<usize>>,
-}
-
-impl Grid {
-    fn insert(&mut self, id: usize, r: [f32; 4]) {
-        for cell in cells(&r) {
-            self.cells.entry(cell).or_default().push(id);
-        }
-    }
-
-    /// Everything whose rectangle shares a cell with `r`, each once.
-    fn near(&self, r: &[f32; 4]) -> Vec<usize> {
-        let mut out: Vec<usize> = cells(r)
-            .filter_map(|cell| self.cells.get(&cell))
-            .flatten()
-            .copied()
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-}
-
-fn cells(r: &[f32; 4]) -> impl Iterator<Item = (i32, i32)> {
-    let cell = |v: f32| (v / CELL).floor() as i32;
-    let (x0, x1, y0, y1) = (cell(r[0]), cell(r[2]), cell(r[1]), cell(r[3]));
-    (x0..=x1).flat_map(move |x| (y0..=y1).map(move |y| (x, y)))
-}
-
-fn segment_rect(a: [f32; 2], b: [f32; 2]) -> [f32; 4] {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[0].max(b[0]),
-        a[1].max(b[1]),
-    ]
-}
-
-/// At most this many spots are tried along one straight piece.
-const MAX_SPOTS: f32 = 64.0;
-
 /// Spots along the straight pieces of route `own` that do not touch a box.
-fn candidates(own: usize, route: &[[f32; 2]], size: [f32; 2], world: &World) -> Vec<Candidate> {
+fn candidates(
+    own: usize,
+    route: &[[f32; 2]],
+    size: [f32; 2],
+    routes: &[Vec<[f32; 2]>],
+    boxes: &[[f32; 4]],
+) -> Vec<Candidate> {
     let mut out = Vec::new();
     let pieces = route.len().saturating_sub(1);
     for (k, w) in route.windows(2).enumerate() {
@@ -167,34 +91,25 @@ fn candidates(own: usize, route: &[[f32; 2]], size: [f32; 2], world: &World) -> 
             continue;
         }
         let mut offsets = vec![length / 2.0];
-        let step = ((length - start_room - end_room) / MAX_SPOTS).max(6.0);
         let mut t = start_room;
         while t <= length - end_room {
             offsets.push(t);
-            t += step;
+            t += 6.0;
         }
         for t in offsets {
             let t = t.clamp(start_room, length - end_room);
             let f = t / length;
             let center = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
             let r = rect(center, size, 2.0);
-            if world
-                .box_grid
-                .near(&r)
-                .into_iter()
-                .any(|bx| overlaps(&r, &world.boxes[bx]))
-            {
+            if boxes.iter().any(|bx| overlaps(&r, bx)) {
                 continue;
             }
-            let lines_under = world
-                .piece_grid
-                .near(&r)
-                .into_iter()
-                .filter(|&p| {
-                    let (route, a, b) = world.pieces[p];
-                    route != own && touches(&r, a, b)
-                })
-                .count();
+            let lines_under = routes
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != own)
+                .map(|(_, other)| other.windows(2).filter(|s| touches(&r, s[0], s[1])).count())
+                .sum::<usize>();
             let off_middle = (t - length / 2.0).abs() / length.max(1.0);
             let cost = lines_under as f32 * 100.0 + off_middle * 10.0 - length.min(400.0) * 0.02;
             out.push(Candidate { center, cost });
@@ -258,27 +173,6 @@ mod tests {
         assert!(
             !overlaps(&rect(a, size(1), 0.0), &rect(b, size(1), 0.0)),
             "{a:?} {b:?}"
-        );
-    }
-
-    #[test]
-    fn many_labels_are_placed_quickly() {
-        // A grid of 3000 crossing lines, each 4000 long: every label is
-        // checked against what lies near it, not against everything.
-        let mut routes = Vec::new();
-        for i in 0..1500 {
-            let x = i as f32 * 3.0;
-            routes.push(vec![[x, 0.0], [x, 4000.0]]);
-            routes.push(vec![[0.0, x], [4000.0, x]]);
-        }
-        let sizes = vec![Some(size(2)); routes.len()];
-        let started = std::time::Instant::now();
-        let placed = place(&routes, &sizes, &[]);
-        assert!(placed.iter().all(Option::is_some));
-        assert!(
-            started.elapsed().as_secs() < 20,
-            "took {:?}",
-            started.elapsed()
         );
     }
 

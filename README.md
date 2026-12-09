@@ -21,20 +21,10 @@ sudo apt install libgl1 libegl1 libxkbcommon-x11-0 libwayland-client0 \
 ./install.sh
 ```
 
-`install.sh` builds ruscal and copies it to `~/.local/bin/ruscal`. If that
-directory is not on your `PATH`, the script adds it in your shell's profile
-(`~/.bashrc`, `~/.zshrc`, fish's `config.fish` or `~/.profile`). Open a new
-terminal, and `ruscal` works from any directory. The first build takes a few
-minutes. Run `./install.sh` again after pulling changes.
-
-| Option | Effect |
-|---|---|
-| `--bin-dir DIR` | install to `DIR` instead |
-| `--no-path` | leave the shell profile alone |
-| `--uninstall` | remove the installed binary |
-
-Without the script, `cargo build --release` builds
-`./target/release/ruscal`. Python projects need no clang.
+`install.sh` builds ruscal, copies it to `~/.local/bin/ruscal` (or the
+directory given as its argument) and adds that directory to `PATH` in your
+shell's profile when needed. The first build takes a few minutes; run it
+again after pulling changes. Python projects need no clang.
 
 ## Use
 
@@ -141,40 +131,25 @@ open in draw.io as editable diagrams.
 
 ## Python projects
 
-A module is a package: a folder with an `__init__.py`. The files of folders
-inside it without an `__init__.py` of their own belong to it too, and files
-outside every package belong to the root module. A module is named after its
-import name, so `src/pantry/kitchen` is `pantry/kitchen`.
+A module is a package: a folder with an `__init__.py`, with the files of
+folders inside it that have none, named after its import name
+(`src/pantry/kitchen` is `pantry/kitchen`). Files outside every package
+belong to the root module. A package's `__init__.py` decides what is public:
+the names in its `__all__`, or without one every name not starting with `_`.
 
-The `__init__.py` decides what a package offers. With an `__all__`, the names
-it lists are public. Without one, every name in the `__init__.py` and in the
-package's files that does not start with `_` is public. Methods of a public
-class are public unless their name starts with `_`.
+Libraries are what `pyproject.toml`, `uv.lock` and `uv.toml` declare, all
+three together. A library declared but never imported is "declared, not
+used"; a module that imports a library and calls nothing in it gets the
+faint "imported" tag.
 
-Libraries are what the project declares in `pyproject.toml`, `uv.lock` and
-`uv.toml`. ruscal reads all three and lists every library any of them names,
-so nothing is lost when they disagree. In `pyproject.toml` it reads
-`[project]` dependencies, optional dependencies, dependency groups, and uv's,
-Poetry's and PDM's own tables. A library that the project declares but never
-imports is listed as "declared, not used". Python has no includes, so a
-module that imports a library and calls nothing in it gets the faint tag,
-marked "imported, nothing called". The packages installed in a virtual environment
-inside the project, such as `.venv`, tell ruscal which import name belongs
-to which library, such as `yaml` to PyYAML. Without them, ruscal guesses from the names.
-
-Python decides little before the program runs, so ruscal follows what the
-code says: imports, constructor calls, `self`, `super()`, type annotations,
-and the functions and lambdas assigned to variables, attributes and
-containers. A method call on an object whose class it cannot tell reaches
-every project method of that name, drawn as a dependent call, unless more
-than eight classes define one. A call through a variable that could hold
-more than 64 functions has no targets, and the report says how many such
-variables there are.
+ruscal follows imports, constructor calls, `self`, `super()`, annotations and
+the functions and lambdas stored in variables, attributes and containers. A
+method call on an object of unknown class reaches every project method of
+that name, drawn as a dependent call.
 
 When a folder holds a Python project and a C++ or Rust project, ruscal asks
-on opening which one to analyse. C++ and Rust are analysed together, Python
-on its own. `--language` answers ahead of time, and `--report` and
-`--export` need it in that case.
+on opening which one to analyse. `--language` answers ahead of time;
+`--report` and `--export` need it then.
 
 ## Rust projects
 

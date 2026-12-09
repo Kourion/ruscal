@@ -183,55 +183,24 @@ code takes about 15 seconds, and later edits take 0.5 to 2 seconds.
 
 ## Python analysis
 
-tree-sitter parses every `.py` file outside virtual environments and
-package directories. On a change only the changed files are parsed again,
-but the facts come from all of them each time. The first load parses on
-several threads.
+tree-sitter parses every `.py` file outside virtual environments and package
+directories; after a change only the changed files are parsed again. A
+package, a folder with an `__init__.py`, is a module named after its import
+name (`src/pantry/kitchen` is `pantry/kitchen`), and its `__init__.py`
+decides what is public.
 
-A package, a folder with an `__init__.py`, is a module, named after its
-import name: `src/pantry/kitchen` is `pantry/kitchen`. Folders inside it
-without an `__init__.py` belong to it, and files outside every package to
-the root module. The `__init__.py` decides what is public: the names in its
-`__all__`, or without one every name without a leading `_`.
+`python` learns the classes of objects from constructor calls, `self`,
+`super()`, annotations and return values, and walks the code three times:
+two passes let these types settle across files, the third records the facts.
+A call on an object of known class is virtual; one on an object of unknown
+class reaches every project method of that name (a dependent call), unless
+built-in types have one or more than 8 classes define one. Function values
+in variables, attributes and containers make indirect calls, as in C++ and
+Rust.
 
-Python decides little before the program runs. `python` learns the classes
-of objects from constructor calls, `self` and `cls`, annotations (also in
-strings, `Optional`, unions and generics), and what functions return. It
-walks the code three times: the first two passes let these types settle
-across files, the third records the facts.
-
-| Call kind | Example | Resolved to |
-|---|---|---|
-| direct | `helper()`, `Stove()`, `super().heat()` | the callee (a class's `__init__`) |
-| virtual | `self.heat()`, `stove.heat()` with `stove: Stove` | the method and its overrides |
-| dependent | `x.heat()`, nothing known about `x` | every project method `heat`, unless built-in types have one or more than 8 classes define one |
-| callable | `handler()`, `STEPS[name](pot)`, `self.cleanups` in a loop | the functions that can reach the callee |
-| library | `requests.get(url)`, `json.loads(s)` | a call into that library; a project function passed to it is called on the caller's behalf |
-
-An attribute of an object whose class is unknown may be the field of that
-name in any class that has one. Two slots per name stand for all of them,
-`F|py:*.<name>` for what is stored and `F|py:*?.<name>` for what is read,
-and each field is joined to them once, so the flows grow with the number of
-reads and fields, not with their product. A name more than 8 classes use
-joins none of them.
-
-Without types, function values still spread far: an identity function's
-parameter receives everything passed to it. The facts of a Python project
-therefore set a limit of 64 functions per slot (see the solver below). On a
-large mix of installed packages, 4,800 files with 89,000 functions, the
-analysis takes about 45 seconds, and 56,000 slots reach the limit.
-
-The libraries are the top-level packages of the imports. The standard
-library's are `std`. A package installed in a virtual environment inside
-the project maps to its distribution through the `RECORD` of its
-`.dist-info`, so `yaml` is PyYAML. Without one, ruscal matches the declared
-names, a short list of aliases and the usual `python-` and `py` affixes.
-`pyproject` reads the declared libraries from `pyproject.toml` (`[project]`,
-dependency groups, and uv's, Poetry's and PDM's tables), `uv.lock` (what the
-project's own packages depend on) and `uv.toml`, and keeps every library any
-of them names. Python has no includes: a module that imports a library and
-calls nothing in it gets the include-only tag, which the window then calls
-"imported".
+Imports of a library are its includes, and the window calls them
+"imported". `pyproject` reads the declared libraries from `pyproject.toml`,
+`uv.lock` and `uv.toml` and keeps every library any of them names.
 
 ## Calls found by name
 
@@ -293,10 +262,6 @@ restricted to function values.
 4. The solver propagates values until nothing changes. An indirect call site
    is a slot too, so a callback passed through another indirect call is still
    found.
-5. A language may set a limit of values per slot (Python sets 64). A slot
-   that would hold more is saturated: it is left empty, so is every slot it
-   flows into, and a call through it has no targets. No slot then holds more
-   than the limit, which bounds the work. C++ and Rust set no limit.
 
 A call site lists every function that may arrive there. In both samples, each
 indirect call lists only functions that can arrive there.
@@ -319,8 +284,8 @@ Each call into code outside the project records only the library name.
   (`vcpkg_installed/`, `_deps/`) is outside the project.
 - Rust uses the crate, named after the direct dependency it comes through. The
   standard library crates are all `std`.
-- Python uses the top-level package of the import, mapped to the
-  distribution that provides it (see Python analysis).
+- Python uses the declared library the import belongs to, else its
+  top-level package. The standard library is `std`.
 
 `cmake` reads the names from every `CMakeLists.txt` and `*.cmake` file
 outside build directories, without running CMake: the packages of
@@ -427,14 +392,9 @@ function pointers pushed through a `&mut Vec`, a static table of `fn`
 pointers, a returned function pointer, closures in generic parameters and
 struct fields, calls inside a macro and test code.
 
-`examples/pantry` is a Python kitchen, with the package in `src/pantry`. Its
-cases include an `__init__.py` with `__all__` and one without, a private
-submodule, an abstract base class with overrides, a dict of functions, a
-list of bound methods and `functools.partial`, a callback stored by another
-class, lambdas kept and lambdas handed to `sorted`, a property, and a test
-folder without `__init__.py`. Its `pyproject.toml`, `uv.lock` and `uv.toml`
-each declare libraries the others do not, one library is imported without
-calls, and another is declared and never imported.
+`examples/pantry` is a Python kitchen: packages with and without `__all__`,
+an abstract base class, a dict of functions, callbacks and lambdas, and
+three dependency files that each declare libraries the others do not.
 
 `cargo test` checks that the samples resolve every indirect call to the right
 functions. `docs/examples/` holds draw.io exports of both samples and of

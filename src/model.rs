@@ -343,10 +343,6 @@ pub struct Stats {
     pub unresolved_calls: usize,
     /// Call edges found only by name in the source text.
     pub by_name_calls: usize,
-    /// Slots that could hold more functions than the analysis follows
-    /// (Python): they are shown empty, and calls through them have no
-    /// targets.
-    pub saturated_slots: usize,
 }
 
 impl Program {
