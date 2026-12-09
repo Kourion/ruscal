@@ -48,10 +48,10 @@ sequence.
   files. `cmake` reads which libraries the CMake files find and link, and
   `pyproject` the libraries a Python project declares. `extract` turns C++
   into facts and is the only user of libclang. `rust` turns Rust into facts
-  and is the only user of rust-analyzer. `python` turns Python into facts and
-  is the only user of tree-sitter. `link` merges the facts and calls
-  `points_to`, a solver over integers that knows no language. `facts` is the
-  vocabulary between them.
+  and is the only user of rust-analyzer. `python/` turns Python into facts,
+  in steps its `mod.rs` lists, and is the only user of tree-sitter. `link`
+  merges the facts and calls `points_to`, a solver over integers that knows
+  no language. `facts` is the vocabulary between them.
 - `graph/`: `views` decides what a view shows. `layout` places boxes and routes
   edges. `labels` places the call counts. `mod.rs` runs the loop and places the
   tags and the corner panels.
