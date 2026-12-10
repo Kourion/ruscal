@@ -591,6 +591,137 @@ mod tests {
     }
 
     #[test]
+    fn a_utility_directory_without_files_takes_in_the_modules_below_it() {
+        let root =
+            std::env::temp_dir().join(format!("ruscal-test-util-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_files(
+            &root,
+            &[
+                ("third_party/a/a.h", "#pragma once\nint a_fn(int x);\n"),
+                (
+                    "third_party/a/a.cpp",
+                    "#include \"third_party/a/a.h\"\nint a_fn(int x) { return x + 1; }\n",
+                ),
+                ("third_party/b/deep/b.h", "#pragma once\nint b_fn(int x);\n"),
+                (
+                    "third_party/b/deep/b.cpp",
+                    "#include \"third_party/b/deep/b.h\"\n\
+                     #include \"third_party/a/a.h\"\n\
+                     int b_fn(int x) { return a_fn(x) * 2; }\n",
+                ),
+                ("core/core.h", "#pragma once\nint core_fn(int x);\n"),
+                (
+                    "core/core.cpp",
+                    "#include \"core/core.h\"\n#include \"third_party/a/a.h\"\n\
+                     int core_fn(int x) { return a_fn(x); }\n",
+                ),
+                (
+                    "app/main.cpp",
+                    "#include \"core/core.h\"\n#include \"third_party/b/deep/b.h\"\n\
+                     int main() { return core_fn(1) + b_fn(2); }\n",
+                ),
+            ],
+        );
+        let program = sample_at(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            program.module_by_path("third_party").is_none(),
+            "no files of its own"
+        );
+        let options = ViewOptions {
+            // The inner one folds into the outer one too.
+            utilities: ["third_party".to_string(), "third_party/b".to_string()].into(),
+            libraries: LibraryTags::None,
+        };
+        let scene = compose(&program, &ViewRequest::Overview, &options);
+        let titles: BTreeSet<&str> = scene.nodes.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, ["app", "core", "third_party"].into());
+        let corner = scene
+            .nodes
+            .iter()
+            .find(|n| n.key == "u:third_party")
+            .expect("third_party in the corner");
+        assert!(corner.in_corner());
+        assert_eq!(corner.subtitle, "used by 2 modules");
+        for folded in [
+            "third_party/a",
+            "third_party/b/deep",
+            "third_party/b/deep/b.cpp",
+        ] {
+            assert!(corner.details.iter().any(|d| d.text == folded), "{folded}");
+        }
+        for caller in ["app", "core"] {
+            let node = scene
+                .nodes
+                .iter()
+                .find(|n| n.title == caller)
+                .expect("a box");
+            let tags: Vec<&str> = node.tags.iter().map(|t| t.label.as_str()).collect();
+            assert_eq!(tags, ["third_party"], "{caller}");
+        }
+        assert_eq!(
+            scene.status.modules,
+            program.modules.len(),
+            "no module added"
+        );
+
+        // The sidebar lists the directory as the utility module, with its
+        // submodules folded in.
+        let entry = scene
+            .nav
+            .iter()
+            .find(|e| e.path == "third_party")
+            .expect("third_party listed");
+        assert!(entry.target.is_some());
+        assert_eq!(entry.folded, ["third_party/a", "third_party/b/deep"]);
+        assert_eq!(entry.public, 2);
+        assert!(!scene.nav.iter().any(|e| e.path.starts_with("third_party/")));
+
+        // Opening a folded module opens the directory, with both functions.
+        let own = compose(
+            &program,
+            &ViewRequest::Module {
+                path: "third_party/b/deep".into(),
+                focus: None,
+            },
+            &options,
+        );
+        assert_eq!(
+            own.view,
+            ViewRequest::Module {
+                path: "third_party".into(),
+                focus: None
+            }
+        );
+        for name in ["a_fn", "b_fn"] {
+            assert!(
+                own.nodes.iter().any(|n| n.title == name && !n.in_corner()),
+                "{name}"
+            );
+        }
+
+        // Without the option, the directory is only a heading in the sidebar.
+        let plain = compose(&program, &ViewRequest::Overview, &ViewOptions::default());
+        assert!(plain.nodes.iter().any(|n| n.title == "third_party/a"));
+        let heading = plain
+            .nav
+            .iter()
+            .find(|e| e.path == "third_party")
+            .expect("a heading");
+        assert!(heading.target.is_none());
+        // A utility that names no directory of modules changes nothing.
+        let unknown = ViewOptions {
+            utilities: ["third".to_string()].into(),
+            libraries: LibraryTags::None,
+        };
+        assert_eq!(
+            shape(&compose(&program, &ViewRequest::Overview, &unknown)),
+            shape(&plain)
+        );
+    }
+
+    #[test]
     fn a_utility_modules_indirect_calls_leave_the_sidebar() {
         let program = sample("hearth");
         let options = ViewOptions {

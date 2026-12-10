@@ -303,7 +303,7 @@ impl eframe::App for App {
             .resizable(true)
             .default_size(270.0)
             .show(ui, |ui| {
-                intents.extend(self.shell.sidebar(ui, &scene));
+                intents.extend(self.shell.sidebar(ui, &scene, &self.options));
             });
         egui::Panel::right("inspector")
             .frame(side)

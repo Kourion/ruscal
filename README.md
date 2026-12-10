@@ -80,8 +80,11 @@ arrows. Select it and press Treat as utility, or start with
 `--utility logging`. The module moves to a corner, and each caller gets a tag
 with its name. The modules below its directory become part of it: with `util`
 a utility, `util/math` and `util/text/ascii` have no box of their own, calls
-into them carry the `util` tag, and opening one of them opens `util`. Its
-indirect calls leave the sidebar list until you open the module. External
+into them carry the `util` tag, and opening one of them opens `util`. A
+directory that holds modules but no files of its own works the same way:
+right-click it in the sidebar tree, or start with `--utility third_party`, and
+`third_party/a` and `third_party/b` become one utility module `third_party`.
+Its indirect calls leave the sidebar list until you open the module. External
 libraries, such as CMake packages and Rust crates, appear the same way. The
 View menu sets which library tags to show.
 
@@ -113,7 +116,7 @@ open in draw.io as editable diagrams.
 | Option | Effect |
 |---|---|
 | `--open VIEW` | start in `modules`, `module:<path>` or `pointers` |
-| `--utility MODULE` | show this module as tags, repeatable |
+| `--utility MODULE` | show this module, or this directory of modules, as tags, repeatable |
 | `--libraries none\|added\|all` | which library tags to show, `added` by default |
 | `--language LANG` | analyse `cpp`, `rust` or `python`, repeatable |
 | `--report` | print the call graph as text and exit |

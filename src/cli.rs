@@ -50,8 +50,9 @@ pub struct Args {
     /// Treat a module that is called from almost everywhere (such as
     /// logging) as a utility: its callers carry a tag with its name instead
     /// of an arrow, and it sits in the corner. The modules below its
-    /// directory are part of it. Repeatable; the module path as shown in the
-    /// overview, e.g. --utility logging --utility util/text.
+    /// directory are part of it; a directory that holds modules but no files
+    /// of its own works too. Repeatable; the path as shown in the overview
+    /// or the sidebar, e.g. --utility logging --utility util/text.
     #[arg(long, value_name = "MODULE")]
     pub utility: Vec<String>,
 
