@@ -10,21 +10,26 @@ updates while you edit, and exports any view to draw.io.
 
 ## Install
 
-On Ubuntu under WSL:
+On Linux, WSL included, run from a clone of this repository:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust 1.95 or newer
-rustup component add rust-src                                     # for Rust projects
-sudo apt install build-essential clang libclang-dev               # for C++ projects
-sudo apt install libgl1 libegl1 libxkbcommon-x11-0 libwayland-client0 \
-                 libwayland-egl1 libx11-6 libxcursor1 libxrandr2 libxi6
 ./install.sh
 ```
 
-`install.sh` builds ruscal, copies it to `~/.local/bin/ruscal` (or the
-directory given as its argument) and adds that directory to `PATH` in your
-shell's profile when needed. The first build takes a few minutes; run it
-again after pulling changes. Python projects need no clang.
+`install.sh` installs what ruscal needs, builds it, copies it to
+`~/.local/bin/ruscal` (or the directory given as its argument) and adds that
+directory to `PATH` in your shell's profile when needed. The first build takes
+a few minutes; run it again after pulling changes.
+
+- Rust 1.95 or newer. When `cargo` is missing, the script installs it with
+  [rustup](https://rustup.rs), with the standard library's source, which Rust
+  projects need. Update an older one with `rustup update`.
+- System packages: a C compiler for the build, clang for C++ projects, and the
+  OpenGL, X11, Wayland and xkbcommon libraries the window opens. With apt
+  (Debian, Ubuntu), dnf (Fedora) or pacman (Arch), the script installs those
+  that are missing, using `sudo`. With another package manager, or to install
+  them yourself, set `RUSCAL_SKIP_PACKAGES=1`; `install.sh` lists the
+  packages for each.
 
 ## Use
 
@@ -120,7 +125,8 @@ open in draw.io as editable diagrams.
 
 - If ruscal cannot find libclang, set `LIBCLANG_PATH`, for example to
   `/usr/lib/llvm-21/lib`.
-- If the window stays black on an older WSLg, set `LIBGL_ALWAYS_SOFTWARE=1`.
+- Under WSL, if the window stays black on an older WSLg, set
+  `LIBGL_ALWAYS_SOFTWARE=1`.
 - ruscal uses the `compile_commands.json` in the root, in `build/` or in
   another build directory at the root, such as `build_sa/`. Pass
   `--compile-commands` to choose one. A database whose paths point elsewhere,
@@ -135,8 +141,8 @@ open in draw.io as editable diagrams.
   `build.ninja` or `compile_commands.json`. For Python it also skips virtual
   environments (folders with a `pyvenv.cfg`), `site-packages`,
   `dist-packages` and `__pycache__`.
-- A project under `/mnt/c` updates once a second, because WSL sends no file
-  events there.
+- Under WSL, a project under `/mnt/c` updates once a second, because WSL
+  sends no file events there.
 
 ## Python projects
 
