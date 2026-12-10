@@ -121,6 +121,11 @@ open in draw.io as editable diagrams.
   another build directory at the root, such as `build_sa/`. Pass
   `--compile-commands` to choose one. A database whose paths point elsewhere,
   such as one built on Windows, is ignored, and the log says so.
+- A database written in a dev container names the project
+  `/workspaces/<folder>`. ruscal reads that folder as the root, whatever the
+  root is called outside the container. Headers installed only in the
+  container are then not found, and the log names their directories: run
+  ruscal inside the container to read them.
 - Without a database ruscal scans the root and skips build directories: those
   named `build`, `out` or `target`, and those that hold `CMakeCache.txt`,
   `build.ninja` or `compile_commands.json`. For Python it also skips virtual

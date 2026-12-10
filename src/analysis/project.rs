@@ -4,7 +4,9 @@
 //! of the three a directory holds.
 //!
 //! C++ arguments come from a `compile_commands.json` when one is given or
-//! found (in the root or in `build/`); otherwise every source file under the
+//! found (in the root or in `build/`); one written in a dev container, with
+//! paths under `/workspaces/<folder>`, is read as if that folder were the
+//! root. Otherwise every source file under the
 //! root is parsed with `-std=c++20 -I<root>` plus any extra arguments. In a
 //! split layout the public `include/` directory and the private `include/`
 //! directories next to each source (`src/devices/include`) are added too, and
@@ -15,7 +17,8 @@
 //! (`pyproject.toml`, `uv.lock`, `setup.py`, …) or a package, a directory
 //! with `__init__.py`. Without C++ or Rust, any `.py` file makes one.
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -54,6 +57,10 @@ const PYTHON_MANIFESTS: &[&str] = &[
 ];
 /// Dependency files the Python analysis reads.
 pub const PYTHON_DEPENDENCY_FILES: &[&str] = &["pyproject.toml", "uv.lock", "uv.toml"];
+/// Where a dev container mounts the project: `/workspaces/<folder>`.
+const CONTAINER_WORKSPACES: &str = "/workspaces";
+/// Compiler flags followed by an include directory.
+const INCLUDE_FLAGS: &[&str] = &["-I", "-isystem", "-iquote", "-idirafter"];
 
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -66,8 +73,22 @@ pub struct Project {
     /// Why the compilation database was not used, if it was found but
     /// listed no file under the root.
     pub database_ignored: Option<String>,
+    /// The dev container the compilation database was written in, when its
+    /// paths are read as under the root.
+    pub container: Option<Container>,
     /// Libraries the project's CMake files link or find, linked ones first.
     pub libraries: Vec<BuildLibrary>,
+}
+
+/// A compilation database written in a dev container, which mounts the
+/// project at `/workspaces/<folder>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Container {
+    /// The project's directory in the container, read as the root.
+    pub workspace: PathBuf,
+    /// Include directories the database names that this machine lacks, such
+    /// as those of a library installed only in the container.
+    pub missing_includes: Vec<PathBuf>,
 }
 
 pub fn is_source(path: &Path) -> bool {
@@ -242,19 +263,31 @@ pub fn discover(
         None => find_database(&root),
     };
     let mut database_ignored = None;
+    let mut container = None;
     let units = match &database {
         Some(db) => {
-            let (units, listed) = from_database(&root, db, extra_args, exclude)?;
+            let (units, listed, workspace) = from_database(&root, db, extra_args, exclude)?;
             if units.is_empty() {
                 // A database from another machine, a container or an old
                 // checkout: its paths point elsewhere. Scan the directory.
+                let hint = workspace.map_or(String::new(), |w| {
+                    format!(
+                        " (it was written in a dev container, where the project is {}: \
+                         run ruscal inside the container to use it)",
+                        w.display()
+                    )
+                });
                 database_ignored = Some(format!(
-                    "{} lists {listed} files, none of them under {}; scanning the directory instead",
+                    "{} lists {listed} files, none of them under {}{hint}; scanning the directory instead",
                     db.display(),
                     root.display()
                 ));
                 from_directory(&root, extra_args, exclude)
             } else {
+                container = workspace.map(|workspace| Container {
+                    workspace,
+                    missing_includes: missing_include_dirs(&units),
+                });
                 units
             }
         }
@@ -269,6 +302,7 @@ pub fn discover(
         database,
         cargo_manifest,
         database_ignored,
+        container,
         libraries,
     })
 }
@@ -484,28 +518,106 @@ fn is_build_dir(dir: &Path) -> bool {
             .any(|m| dir.join(m).is_file())
 }
 
-/// The units a compilation database lists under the root, and how many
-/// entries it has in all.
+/// A dev container's workspace and the root it stands for: a path below
+/// the first is the same path below the second.
+type Rebase<'a> = Option<(&'a Path, &'a Path)>;
+
+/// The units a compilation database lists under the root, how many entries
+/// it has in all, and the dev container's workspace when its paths are
+/// there, as `/workspaces/<folder>/src/main.cc`. Then that folder is the
+/// root, whatever the root is called here.
 fn from_database(
     root: &Path,
     db: &Path,
     extra_args: &[String],
     exclude: &[String],
-) -> Result<(Vec<TuSpec>, usize), String> {
+) -> Result<(Vec<TuSpec>, usize, Option<PathBuf>), String> {
     let text =
         std::fs::read_to_string(db).map_err(|e| format!("cannot read {}: {e}", db.display()))?;
     let entries: Vec<Value> = serde_json::from_str(&text)
         .map_err(|e| format!("{} is not a compilation database: {e}", db.display()))?;
+    let units = database_units(root, db, &entries, None, extra_args, exclude);
+    let workspace = container_workspace(&entries).filter(|_| units.is_empty());
+    let units = match &workspace {
+        Some(workspace) => database_units(
+            root,
+            db,
+            &entries,
+            Some((workspace, root)),
+            extra_args,
+            exclude,
+        ),
+        None => units,
+    };
+    Ok((units, entries.len(), workspace))
+}
+
+/// `/workspaces/<folder>` when the first entry's paths are below it.
+fn container_workspace(entries: &[Value]) -> Option<PathBuf> {
+    let entry = entries.first()?;
+    [&entry["file"], &entry["directory"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find_map(|path| {
+            let rest = Path::new(path).strip_prefix(CONTAINER_WORKSPACES).ok()?;
+            match rest.components().next()? {
+                Component::Normal(folder) => Some(Path::new(CONTAINER_WORKSPACES).join(folder)),
+                _ => None,
+            }
+        })
+}
+
+/// `path`, with the dev container's workspace replaced by the root.
+fn rebased(path: PathBuf, rebase: Rebase) -> PathBuf {
+    match rebase
+        .and_then(|(workspace, root)| path.strip_prefix(workspace).ok().map(|r| root.join(r)))
+    {
+        Some(local) => local,
+        None => path,
+    }
+}
+
+/// Include directories in the units' arguments that do not exist.
+fn missing_include_dirs(units: &[TuSpec]) -> Vec<PathBuf> {
+    let mut missing = BTreeSet::new();
+    for unit in units {
+        let mut args = unit.args.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            let dir = if INCLUDE_FLAGS.contains(&arg) {
+                args.next()
+            } else {
+                arg.strip_prefix("-I")
+            };
+            if let Some(dir) = dir.filter(|d| !d.is_empty() && !Path::new(d).is_dir()) {
+                missing.insert(PathBuf::from(dir));
+            }
+        }
+    }
+    missing.into_iter().collect()
+}
+
+/// The units the entries list under the root, their paths read through
+/// `rebase`.
+fn database_units(
+    root: &Path,
+    db: &Path,
+    entries: &[Value],
+    rebase: Rebase,
+    extra_args: &[String],
+    exclude: &[String],
+) -> Vec<TuSpec> {
     let mut units: Vec<TuSpec> = Vec::new();
-    let listed = entries.len();
     // A relative "directory" is relative to the database itself.
     let db_dir = db.parent().unwrap_or(Path::new("."));
     for entry in entries {
-        let directory = absolute(db_dir, entry["directory"].as_str().unwrap_or("."));
+        let directory = rebased(
+            absolute(db_dir, entry["directory"].as_str().unwrap_or(".")),
+            rebase,
+        );
         let Some(file) = entry["file"].as_str() else {
             continue;
         };
-        let file = absolute(&directory, file);
+        let file = rebased(absolute(&directory, file), rebase);
         let file = file.canonicalize().unwrap_or(file);
         if !inside_root(root, &file, exclude) || units.iter().any(|u| u.file == file) {
             continue;
@@ -519,12 +631,12 @@ fn from_database(
         } else {
             continue;
         };
-        let mut args = clean_arguments(&raw, &directory, &file);
+        let mut args = clean_arguments(&raw, &directory, &file, rebase);
         args.extend(extra_args.iter().cloned());
         units.push(TuSpec { file, args });
     }
     units.sort_by(|a, b| a.file.cmp(&b.file));
-    Ok((units, listed))
+    units
 }
 
 fn inside_root(root: &Path, file: &Path, exclude: &[String]) -> bool {
@@ -540,10 +652,11 @@ fn inside_root(root: &Path, file: &Path, exclude: &[String]) -> bool {
 }
 
 /// Drops the compiler, output and input from a compile command and makes
-/// include paths absolute.
-fn clean_arguments(raw: &[String], directory: &Path, file: &Path) -> Vec<String> {
+/// include paths absolute, read through `rebase`.
+fn clean_arguments(raw: &[String], directory: &Path, file: &Path, rebase: Rebase) -> Vec<String> {
     const WITH_VALUE: &[&str] = &["-o", "-MF", "-MT", "-MQ", "-Xclang"];
     const PATH_FLAGS: &[&str] = &["-I", "-isystem", "-iquote", "-idirafter", "-include"];
+    let place = |path: &str| rebased(absolute(directory, path), rebase);
     let mut out = Vec::new();
     let mut i = 1; // skip the compiler
     while i < raw.len() {
@@ -554,23 +667,21 @@ fn clean_arguments(raw: &[String], directory: &Path, file: &Path) -> Vec<String>
         }
         if PATH_FLAGS.contains(&arg) && i + 1 < raw.len() {
             out.push(arg.to_string());
-            out.push(absolute(directory, &raw[i + 1]).display().to_string());
+            out.push(place(&raw[i + 1]).display().to_string());
             i += 2;
             continue;
         }
         if let Some(rest) = arg.strip_prefix("-I") {
-            out.push(format!("-I{}", absolute(directory, rest).display()));
+            out.push(format!("-I{}", place(rest).display()));
         } else if matches!(
             arg,
             "-c" | "-S" | "-E" | "-MD" | "-MMD" | "-M" | "-MM" | "--"
         ) || (arg.starts_with("-o") && arg.len() > 2)
         {
             // dropped
-        } else if !arg.starts_with('-') && absolute(directory, arg) == file {
+        } else if !arg.starts_with('-') && place(arg) == file {
             // the input file itself
-        } else if !arg.starts_with('-')
-            && absolute(directory, arg).canonicalize().ok().as_deref() == Some(file)
-        {
+        } else if !arg.starts_with('-') && place(arg).canonicalize().ok().as_deref() == Some(file) {
             // the input file, spelled differently
         } else {
             out.push(arg.to_string());
@@ -637,6 +748,79 @@ mod tests {
         let reason = found.database_ignored.expect("says why");
         assert!(
             reason.contains("lists 1 files, none of them under"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_database_from_a_dev_container_is_read_under_the_root() {
+        // Built in a dev container, which mounts the project at
+        // /workspaces/app, then opened outside it in a folder of another name.
+        let database = r#"[
+            {"directory": "/workspaces/app/build",
+             "command": "/usr/bin/c++ -I/workspaces/app/include -isystem /workspaces/app/build/vcpkg_installed/x64-linux/include -isystem /opt/ruscal-test-container-only/include -std=c++20 -o main.o -c /workspaces/app/src/main.cc",
+             "file": "/workspaces/app/src/main.cc"},
+            {"directory": "/workspaces/app/build",
+             "command": "/usr/bin/c++ -c ../src/util.cc",
+             "file": "../src/util.cc"}]"#;
+        let root = project(
+            "dev-container",
+            &[
+                ("build/compile_commands.json", database),
+                ("build/vcpkg_installed/x64-linux/include/fmt/core.h", ""),
+                ("include/app.h", ""),
+                ("src/main.cc", "int main() { return 0; }\n"),
+                ("src/util.cc", "int util() { return 1; }\n"),
+                ("src/unlisted.cc", "int unlisted() { return 2; }\n"),
+            ],
+        );
+        let found = discover(&root, None, &[], &[]).expect("discovered");
+        let _ = std::fs::remove_dir_all(&root);
+        let local = |path: &str| found.root.join(path).display().to_string();
+        assert!(found.database.is_some() && found.database_ignored.is_none());
+        let names: Vec<String> = found
+            .units
+            .iter()
+            .map(|u| u.file.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["main.cc", "util.cc"]);
+        assert_eq!(
+            found.units[0].args,
+            vec![
+                format!("-I{}", local("include")),
+                "-isystem".to_string(),
+                local("build/vcpkg_installed/x64-linux/include"),
+                "-isystem".to_string(),
+                "/opt/ruscal-test-container-only/include".to_string(),
+                "-std=c++20".to_string(),
+            ]
+        );
+        assert_eq!(
+            found.container,
+            Some(Container {
+                workspace: PathBuf::from("/workspaces/app"),
+                missing_includes: vec![PathBuf::from("/opt/ruscal-test-container-only/include")],
+            })
+        );
+
+        // A container database whose files are not here is ignored, saying
+        // where to run ruscal instead.
+        let database = r#"[{"directory": "/workspaces/other/build",
+                            "command": "/usr/bin/c++ -c ../src/gone.cc",
+                            "file": "../src/gone.cc"}]"#;
+        let root = project(
+            "other-container",
+            &[
+                ("build/compile_commands.json", database),
+                ("src/main.cc", "int main() { return 0; }\n"),
+            ],
+        );
+        let found = discover(&root, None, &[], &[]).expect("discovered");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(found.container.is_none() && found.database.is_none());
+        let reason = found.database_ignored.expect("says why");
+        assert!(
+            reason.contains("dev container, where the project is /workspaces/other"),
             "{reason}"
         );
     }
@@ -812,7 +996,7 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let args = clean_arguments(&raw, Path::new("/p/build"), Path::new("/p/a.cpp"));
+        let args = clean_arguments(&raw, Path::new("/p/build"), Path::new("/p/a.cpp"), None);
         assert_eq!(args, vec!["-I/p/build/inc", "-I", "/abs", "-std=c++20"]);
     }
 

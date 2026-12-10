@@ -87,10 +87,15 @@ in the other directories at the root, preferring names that start with
 `build`. A relative `directory` in the database is relative to the database
 file. If the database lists no file under the root, for example because it
 was generated on Windows or in a container, ruscal logs that and scans the
-directory instead. The scan matches extensions without regard to case,
-follows symlinked directories once each, and skips build directories: those
-named `build`, `out`, `target` or `cmake-build-*`, and any that hold
-`CMakeCache.txt`, `build.ninja` or `compile_commands.json`. It also skips the
+directory instead. A dev container is the exception: it mounts the project at
+`/workspaces/<folder>`, so when the first entry lies there, ruscal reads that
+folder as the root in every path of the database: `directory`, `file` and
+the include flags. The log then warns about include directories that exist
+only in the container, because their headers will be missing. The scan
+matches extensions without regard to case, follows symlinked directories
+once each, and skips build directories: those named `build`, `out`, `target`
+or `cmake-build-*`, and any that hold `CMakeCache.txt`, `build.ninja` or
+`compile_commands.json`. It also skips the
 directories package managers fill with other projects' code: `vcpkg/`,
 `vcpkg_installed/`, `_deps/` and `node_modules/`. What lies below them is a
 library's, even inside the root. It parses each file with `-I` for the root,
