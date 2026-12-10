@@ -623,6 +623,19 @@ mod tests {
             languages: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the sample analyses");
+        // The sample loads without diagnostics. When a toolchain probe fails
+        // (`rustc --print sysroot`, for one), the standard library is left
+        // out, `Box::new(…)` no longer resolves and the sites below lose
+        // their targets: say so here rather than through a missing site.
+        assert!(
+            program.diagnostics.is_empty(),
+            "the Rust sample did not load cleanly: {:?}",
+            program
+                .diagnostics
+                .iter()
+                .map(|d| &d.message)
+                .collect::<Vec<_>>()
+        );
         let mut sites = BTreeMap::new();
         for site in &program.indirect_sites {
             let targets = site
