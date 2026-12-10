@@ -108,8 +108,8 @@ const MAX_DETAIL_LINES: usize = 60;
 const MAX_NODE_WIDTH: f32 = 300.0;
 
 pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) -> View {
-    let index = Index::new(program);
-    let request = validate(program, request);
+    let index = Index::new(program, options);
+    let request = validate(program, &index, request);
     let mut builder = Builder::new(program, &index, options);
     let (direction, unit) = match &request {
         ViewRequest::Overview => {
@@ -126,6 +126,7 @@ pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) ->
         }
     };
     let (nodes, edges, placements, corner_from) = builder.finish(unit);
+    let (sites, sites_hidden) = site_list(program, &index, &request);
     let scene = Scene {
         title: title(program, &request),
         description: description(&request),
@@ -135,8 +136,9 @@ pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) ->
         panels: Vec::new(),
         tag_row: 0.0,
         size: [0.0, 0.0],
-        nav: navigation(program, &request),
-        sites: site_list(program, &request),
+        nav: navigation(program, &index, &request),
+        sites,
+        sites_hidden,
         status: status(program),
         diagnostics: program.diagnostics.iter().map(diagnostic_line).collect(),
         imports: Words::of(program).imports,
@@ -151,8 +153,9 @@ pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) ->
 }
 
 /// Resolves the request against the program: focus given as a name or
-/// location becomes a key, and parts that no longer exist are dropped.
-fn validate(program: &Program, request: &ViewRequest) -> ViewRequest {
+/// location becomes a key, a module folded into a utility module becomes
+/// that module, and parts that no longer exist are dropped.
+fn validate(program: &Program, index: &Index, request: &ViewRequest) -> ViewRequest {
     match request {
         ViewRequest::Overview => ViewRequest::Overview,
         ViewRequest::Module { path, focus } => {
@@ -160,13 +163,14 @@ fn validate(program: &Program, request: &ViewRequest) -> ViewRequest {
             match program.module_by_path(path) {
                 None => ViewRequest::Overview,
                 Some(module) => {
+                    let module = index.shown_as[module];
                     let focus = focus
                         .as_deref()
                         .and_then(|wanted| find_function(program, wanted))
-                        .filter(|&f| program.functions[f].module == module)
+                        .filter(|&f| index.module_of[f] == module)
                         .map(|f| program.functions[f].key.clone());
                     ViewRequest::Module {
-                        path: path.to_string(),
+                        path: program.modules[module].path.clone(),
                         focus,
                     }
                 }
@@ -217,12 +221,23 @@ struct Index {
     flows_out_of: Vec<Vec<usize>>,
     site_of_slot: HashMap<SlotId, usize>,
     library_calls_from: Vec<Vec<usize>>,
+    /// The module each module is shown as: itself, or the utility module
+    /// whose directory holds it ([`fold`]).
+    shown_as: Vec<ModuleId>,
+    /// The module each function is shown in: `shown_as` of its own.
+    module_of: Vec<ModuleId>,
+    /// The utility modules, none of them folded into another.
+    utilities: HashSet<ModuleId>,
 }
 
 impl Index {
-    fn new(program: &Program) -> Self {
+    fn new(program: &Program, options: &ViewOptions) -> Self {
         let functions = program.functions.len();
         let slots = program.slots.len();
+        let shown_as = fold(program, &options.utilities);
+        let utilities = (0..program.modules.len())
+            .filter(|&m| shown_as[m] == m && options.utilities.contains(&program.modules[m].path))
+            .collect();
         let mut index = Index {
             calls_from: vec![Vec::new(); functions],
             calls_to: vec![Vec::new(); functions],
@@ -232,6 +247,13 @@ impl Index {
             flows_out_of: vec![Vec::new(); slots],
             site_of_slot: HashMap::new(),
             library_calls_from: vec![Vec::new(); functions],
+            module_of: program
+                .functions
+                .iter()
+                .map(|f| shown_as[f.module])
+                .collect(),
+            shown_as,
+            utilities,
         };
         for (i, call) in program.library_calls.iter().enumerate() {
             index.library_calls_from[call.caller].push(i);
@@ -255,6 +277,47 @@ impl Index {
         }
         index
     }
+
+    /// The functions shown in `module`: its own and those of the modules
+    /// folded into it.
+    fn functions_in(&self, module: ModuleId) -> impl Iterator<Item = FunctionId> + '_ {
+        (0..self.module_of.len()).filter(move |&f| self.module_of[f] == module)
+    }
+
+    /// The modules shown as `module`: itself and those folded into it.
+    fn folded_into(&self, module: ModuleId) -> impl Iterator<Item = ModuleId> + '_ {
+        (0..self.shown_as.len()).filter(move |&m| self.shown_as[m] == module)
+    }
+}
+
+/// Which module each module is shown as. A utility module takes in the
+/// modules below its directory, so with `util` a utility, `util/math` and
+/// `util/text/ascii` are part of it in every view. The outermost utility
+/// wins. The root holds no other module: as a utility it stands alone.
+fn fold(program: &Program, utilities: &BTreeSet<String>) -> Vec<ModuleId> {
+    let parents: Vec<(ModuleId, &str)> = program
+        .modules
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !m.path.is_empty() && utilities.contains(&m.path))
+        .map(|(i, m)| (i, m.path.as_str()))
+        .collect();
+    program
+        .modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            parents
+                .iter()
+                .filter(|(_, parent)| {
+                    m.path
+                        .strip_prefix(parent)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+                .min_by_key(|(_, parent)| parent.len())
+                .map_or(i, |&(parent, _)| parent)
+        })
+        .collect()
 }
 
 // ----- building ------------------------------------------------------------------
@@ -300,7 +363,8 @@ struct Builder<'p> {
     program: &'p Program,
     index: &'p Index,
     options: &'p ViewOptions,
-    /// Utility modules (never the module being viewed).
+    /// Utility modules (never the module being viewed), each standing for
+    /// the modules folded into it.
     utilities: HashSet<ModuleId>,
     nodes: Vec<Node>,
     placements: Vec<Placement>,
@@ -316,18 +380,11 @@ struct Builder<'p> {
 
 impl<'p> Builder<'p> {
     fn new(program: &'p Program, index: &'p Index, options: &'p ViewOptions) -> Self {
-        let utilities = program
-            .modules
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| options.utilities.contains(&m.path))
-            .map(|(i, _)| i)
-            .collect();
         Builder {
             program,
             index,
             options,
-            utilities,
+            utilities: index.utilities.clone(),
             nodes: Vec::new(),
             placements: Vec::new(),
             node_ids: HashMap::new(),
@@ -590,14 +647,15 @@ impl<'p> Builder<'p> {
 
     fn overview(&mut self) {
         let program = self.program;
+        let index = self.index;
         for module in 0..program.modules.len() {
-            if !self.utilities.contains(&module) {
+            if index.shown_as[module] == module && !self.utilities.contains(&module) {
                 self.module_node(module);
             }
         }
         for call in &program.calls {
-            let from = program.functions[call.caller].module;
-            let to = program.functions[call.callee].module;
+            let from = index.module_of[call.caller];
+            let to = index.module_of[call.callee];
             if from == to || self.utilities.contains(&from) {
                 continue;
             }
@@ -626,7 +684,7 @@ impl<'p> Builder<'p> {
                     function_title(program, call.caller),
                     function_title(program, call.callee)
                 ),
-                link: Some(focus_on(program, call.callee)),
+                link: Some(focus_on(program, index, call.callee)),
                 source: Some(source(program, &call.site)),
                 ..Detail::default()
             };
@@ -634,7 +692,7 @@ impl<'p> Builder<'p> {
         }
         self.includes_by_box = true;
         for (i, call) in program.library_calls.iter().enumerate() {
-            let module = program.functions[call.caller].module;
+            let module = index.module_of[call.caller];
             if self.utilities.contains(&module) {
                 let user = program.modules[module].display_name().to_string();
                 self.library_use(None, user, i);
@@ -644,9 +702,9 @@ impl<'p> Builder<'p> {
             }
         }
         for (i, include) in program.library_includes.iter().enumerate() {
-            let includer = program.modules[include.module].display_name().to_string();
-            let node = (!self.utilities.contains(&include.module))
-                .then(|| self.module_node(include.module));
+            let module = index.shown_as[include.module];
+            let includer = program.modules[module].display_name().to_string();
+            let node = (!self.utilities.contains(&module)).then(|| self.module_node(module));
             self.library_include(node, includer, i);
         }
         // Every library the build links, used or not.
@@ -662,14 +720,15 @@ impl<'p> Builder<'p> {
         let index = self.index;
         let path = program.modules[module].path.clone();
         self.node(format!("m:{path}"), || {
-            let public = functions_of(program, module)
+            let public = index
+                .functions_in(module)
                 .filter(|&f| is_public(program, f))
                 .count();
-            let internal = functions_of(program, module).count() - public;
+            let internal = index.functions_in(module).count() - public;
             let sites = program
                 .indirect_sites
                 .iter()
-                .filter(|s| program.functions[s.caller].module == module)
+                .filter(|s| index.module_of[s.caller] == module)
                 .count();
             let title = program.modules[module].display_name().to_string();
             let subtitle = format!("{public} public · {internal} internal");
@@ -704,13 +763,14 @@ impl<'p> Builder<'p> {
 
     fn module(&mut self, path: &str, focus: Option<&str>) {
         let program = self.program;
-        let Some(module) = program.module_by_path(path) else {
+        let index = self.index;
+        let Some(module) = program.module_by_path(path).map(|m| index.shown_as[m]) else {
             return;
         };
         let focus = focus.and_then(|k| program.function_by_key(k));
         let visible: BTreeSet<FunctionId> = match focus {
-            Some(start) => reachable_inside(program, self.index, start, module),
-            None => functions_of(program, module).collect(),
+            Some(start) => reachable_inside(program, index, start, module),
+            None => index.functions_in(module).collect(),
         };
         for &function in &visible {
             self.member_node(function);
@@ -732,11 +792,11 @@ impl<'p> Builder<'p> {
         }
         self.utilities.remove(&module);
         for (i, call) in program.calls.iter().enumerate() {
-            let caller_module = program.functions[call.caller].module;
-            let callee_module = program.functions[call.callee].module;
+            let caller_module = index.module_of[call.caller];
+            let callee_module = index.module_of[call.callee];
             let caller_inside = caller_module == module;
             let callee_inside = callee_module == module;
-            let detail = Some(call_detail(program, i));
+            let detail = Some(call_detail(program, index, i));
             if caller_inside && visible.contains(&call.caller) {
                 let from = self.member_node(call.caller);
                 if self.utilities.contains(&callee_module) {
@@ -758,7 +818,7 @@ impl<'p> Builder<'p> {
                 {
                     continue;
                 }
-                let from = self.caller_node(program.functions[call.caller].module);
+                let from = self.caller_node(caller_module);
                 let to = self.member_node(call.callee);
                 self.edge(from, to, call_style(call.kind), detail);
             }
@@ -773,7 +833,7 @@ impl<'p> Builder<'p> {
         if focus.is_none() {
             let name = program.modules[module].display_name().to_string();
             for (i, include) in program.library_includes.iter().enumerate() {
-                if include.module == module {
+                if index.shown_as[include.module] == module {
                     self.library_include(None, name.clone(), i);
                 }
             }
@@ -802,7 +862,7 @@ impl<'p> Builder<'p> {
                     NodeRole::Internal
                 },
                 center: [0.0; 2],
-                open: Some(focus_on(program, function)),
+                open: Some(focus_on(program, index, function)),
                 source: Some(source(program, &f.location)),
                 details: function_details(program, index, function),
                 tags: Vec::new(),
@@ -828,8 +888,9 @@ impl<'p> Builder<'p> {
         let index = self.index;
         self.node(format!("x:{}", program.functions[function].key), || {
             let f = &program.functions[function];
+            let module = index.module_of[function];
             let title = function_title(program, function);
-            let subtitle = format!("→ {}", program.modules[f.module].display_name());
+            let subtitle = format!("→ {}", program.modules[module].display_name());
             let node = Node {
                 key: format!("x:{}", f.key),
                 size: node_size(&title, &subtitle, 120.0, 50.0),
@@ -838,17 +899,17 @@ impl<'p> Builder<'p> {
                 badge: None,
                 role: NodeRole::External,
                 center: [0.0; 2],
-                open: Some(focus_on(program, function)),
+                open: Some(focus_on(program, index, function)),
                 source: Some(source(program, &f.location)),
                 details: function_details(program, index, function),
                 tags: Vec::new(),
-                module: Some(program.modules[f.module].path.clone()),
+                module: Some(program.modules[module].path.clone()),
             };
             (
                 node,
                 Placement {
                     band: Band::Last,
-                    order: (f.module * 100_000 + function) as u32,
+                    order: (module * 100_000 + function) as u32,
                 },
             )
         })
@@ -946,7 +1007,7 @@ impl<'p> Builder<'p> {
             let title = function_title(program, function);
             let subtitle = format!(
                 "{} · {}",
-                program.modules[f.module].display_name(),
+                program.modules[index.module_of[function]].display_name(),
                 file_line(&f.location)
             );
             let node = Node {
@@ -957,7 +1018,7 @@ impl<'p> Builder<'p> {
                 badge: None,
                 role: NodeRole::Source,
                 center: [0.0; 2],
-                open: Some(focus_on(program, function)),
+                open: Some(focus_on(program, index, function)),
                 source: Some(source(program, &f.location)),
                 details: function_details(program, index, function),
                 tags: Vec::new(),
@@ -1024,21 +1085,12 @@ impl<'p> Builder<'p> {
 
 // ----- selection helpers ---------------------------------------------------------
 
-fn functions_of(program: &Program, module: ModuleId) -> impl Iterator<Item = FunctionId> + '_ {
-    program
-        .functions
-        .iter()
-        .enumerate()
-        .filter(move |(_, f)| f.module == module)
-        .map(|(i, _)| i)
-}
-
 fn is_public(program: &Program, function: FunctionId) -> bool {
     program.functions[function].visibility == Visibility::Public
 }
 
-/// Functions of `module` reachable from `start` through calls that stay in
-/// the module.
+/// Functions of `module` (with the modules folded into it) reachable from
+/// `start` through calls that stay in the module.
 fn reachable_inside(
     program: &Program,
     index: &Index,
@@ -1050,7 +1102,7 @@ fn reachable_inside(
     while let Some(function) = queue.pop_front() {
         for &call in &index.calls_from[function] {
             let callee = program.calls[call].callee;
-            if program.functions[callee].module == module && seen.insert(callee) {
+            if index.module_of[callee] == module && seen.insert(callee) {
                 queue.push_back(callee);
             }
         }
@@ -1062,7 +1114,7 @@ fn reachable_inside(
             }
         }
         for &overrider in &program.functions[function].overridden_by {
-            if program.functions[overrider].module == module && seen.insert(overrider) {
+            if index.module_of[overrider] == module && seen.insert(overrider) {
                 queue.push_back(overrider);
             }
         }
@@ -1081,11 +1133,11 @@ fn call_style(kind: CallKind) -> EdgeStyle {
     }
 }
 
-fn focus_on(program: &Program, function: FunctionId) -> ViewRequest {
-    let f = &program.functions[function];
+/// The view of `function`'s module, in focus on it.
+fn focus_on(program: &Program, index: &Index, function: FunctionId) -> ViewRequest {
     ViewRequest::Module {
-        path: program.modules[f.module].path.clone(),
-        focus: Some(f.key.clone()),
+        path: program.modules[index.module_of[function]].path.clone(),
+        focus: Some(program.functions[function].key.clone()),
     }
 }
 
@@ -1316,7 +1368,7 @@ fn kind_text(program: &Program, function: FunctionId) -> String {
     text
 }
 
-fn call_detail(program: &Program, call: usize) -> Detail {
+fn call_detail(program: &Program, index: &Index, call: usize) -> Detail {
     let call = &program.calls[call];
     let via = call
         .via
@@ -1329,7 +1381,7 @@ fn call_detail(program: &Program, call: usize) -> Detail {
             function_title(program, call.caller),
             function_title(program, call.callee)
         ),
-        link: Some(focus_on(program, call.callee)),
+        link: Some(focus_on(program, index, call.callee)),
         source: Some(source(program, &call.site)),
         ..Detail::default()
     }
@@ -1337,6 +1389,7 @@ fn call_detail(program: &Program, call: usize) -> Detail {
 
 fn function_details(program: &Program, index: &Index, function: FunctionId) -> Vec<Detail> {
     let f = &program.functions[function];
+    let module = index.module_of[function];
     let mut details = vec![
         Detail::heading(f.qualified.clone()),
         Detail::line("signature", &f.signature),
@@ -1347,21 +1400,21 @@ fn function_details(program: &Program, index: &Index, function: FunctionId) -> V
         },
         Detail {
             link: Some(ViewRequest::Module {
-                path: program.modules[f.module].path.clone(),
+                path: program.modules[module].path.clone(),
                 focus: None,
             }),
-            ..Detail::line("module", program.modules[f.module].display_name())
+            ..Detail::line("module", program.modules[module].display_name())
         },
     ];
     if let Some(outer) = f.enclosing {
         details.push(Detail {
-            link: Some(focus_on(program, outer)),
+            link: Some(focus_on(program, index, outer)),
             ..Detail::line("written in", &program.functions[outer].qualified)
         });
     }
     for &overrider in &f.overridden_by {
         details.push(Detail {
-            link: Some(focus_on(program, overrider)),
+            link: Some(focus_on(program, index, overrider)),
             source: Some(source(program, &program.functions[overrider].location)),
             ..Detail::line("overridden by", &program.functions[overrider].qualified)
         });
@@ -1380,10 +1433,13 @@ fn function_details(program: &Program, index: &Index, function: FunctionId) -> V
         }
         details.push(Detail::heading(format!("{heading} ({})", grouped.len())));
         for ((peer, kind), (count, site)) in grouped.into_iter().take(MAX_DETAIL_LINES) {
-            let p = &program.functions[peer];
+            let peer_module = index.module_of[peer];
             let mut text = function_title(program, peer);
-            if p.module != f.module {
-                text.push_str(&format!("  [{}]", program.modules[p.module].display_name()));
+            if peer_module != module {
+                text.push_str(&format!(
+                    "  [{}]",
+                    program.modules[peer_module].display_name()
+                ));
             }
             if count > 1 {
                 text.push_str(&format!("  ×{count}"));
@@ -1391,7 +1447,7 @@ fn function_details(program: &Program, index: &Index, function: FunctionId) -> V
             details.push(Detail {
                 label: kind.label().to_string(),
                 text,
-                link: Some(focus_on(program, peer)),
+                link: Some(focus_on(program, index, peer)),
                 source: Some(source(program, &site)),
                 ..Detail::default()
             });
@@ -1449,11 +1505,28 @@ fn function_details(program: &Program, index: &Index, function: FunctionId) -> V
     details
 }
 
+/// A module, with the modules folded into it.
 fn module_details(program: &Program, index: &Index, module: ModuleId) -> Vec<Detail> {
     let m = &program.modules[module];
     let mut details = vec![Detail::heading(format!("Module {}", m.display_name()))];
-    details.push(Detail::heading(format!("Files ({})", m.files.len())));
-    for file in &m.files {
+    let folded: Vec<ModuleId> = index.folded_into(module).filter(|&f| f != module).collect();
+    if !folded.is_empty() {
+        details.push(Detail::heading(format!(
+            "Folded in, below its directory ({})",
+            folded.len()
+        )));
+        details.extend(
+            folded
+                .iter()
+                .map(|&f| Detail::line("", program.modules[f].display_name())),
+        );
+    }
+    let files: Vec<&String> = index
+        .folded_into(module)
+        .flat_map(|f| &program.modules[f].files)
+        .collect();
+    details.push(Detail::heading(format!("Files ({})", files.len())));
+    for file in files {
         let location = Location {
             file: file.clone(),
             line: 1,
@@ -1464,7 +1537,8 @@ fn module_details(program: &Program, index: &Index, module: ModuleId) -> Vec<Det
             ..Detail::line("", file)
         });
     }
-    let public: Vec<FunctionId> = functions_of(program, module)
+    let public: Vec<FunctionId> = index
+        .functions_in(module)
         .filter(|&f| is_public(program, f))
         .collect();
     details.push(Detail::heading(format!(
@@ -1473,22 +1547,22 @@ fn module_details(program: &Program, index: &Index, module: ModuleId) -> Vec<Det
     )));
     for function in public {
         details.push(Detail {
-            link: Some(focus_on(program, function)),
+            link: Some(focus_on(program, index, function)),
             source: Some(source(program, &program.functions[function].location)),
             ..Detail::line("", &function_title(program, function))
         });
     }
     let mut used_by: BTreeMap<ModuleId, usize> = BTreeMap::new();
     let mut uses: BTreeMap<ModuleId, usize> = BTreeMap::new();
-    for function in functions_of(program, module) {
+    for function in index.functions_in(module) {
         for &call in &index.calls_to[function] {
-            let other = program.functions[program.calls[call].caller].module;
+            let other = index.module_of[program.calls[call].caller];
             if other != module {
                 *used_by.entry(other).or_default() += 1;
             }
         }
         for &call in &index.calls_from[function] {
-            let other = program.functions[program.calls[call].callee].module;
+            let other = index.module_of[program.calls[call].callee];
             if other != module {
                 *uses.entry(other).or_default() += 1;
             }
@@ -1497,7 +1571,7 @@ fn module_details(program: &Program, index: &Index, module: ModuleId) -> Vec<Det
     let includes: Vec<&LibraryInclude> = program
         .library_includes
         .iter()
-        .filter(|i| i.module == module)
+        .filter(|i| index.shown_as[i.module] == module)
         .filter(|i| !STANDARD_LIBRARIES.contains(&program.libraries[i.library].name.as_str()))
         .collect();
     if !includes.is_empty() {
@@ -1536,7 +1610,7 @@ fn module_details(program: &Program, index: &Index, module: ModuleId) -> Vec<Det
     let sites: Vec<_> = program
         .indirect_sites
         .iter()
-        .filter(|s| program.functions[s.caller].module == module)
+        .filter(|s| index.module_of[s.caller] == module)
         .collect();
     if !sites.is_empty() {
         details.push(Detail::heading(format!(
@@ -1572,7 +1646,7 @@ fn slot_details(program: &Program, index: &Index, slot: SlotId) -> Vec<Detail> {
     }
     if let Some(owner) = s.owner {
         details.push(Detail {
-            link: Some(focus_on(program, owner)),
+            link: Some(focus_on(program, index, owner)),
             ..Detail::line("in", &program.functions[owner].qualified)
         });
     }
@@ -1585,7 +1659,7 @@ fn slot_details(program: &Program, index: &Index, slot: SlotId) -> Vec<Detail> {
     details.push(Detail::heading(format!("May hold ({})", s.targets.len())));
     for &target in &s.targets {
         details.push(Detail {
-            link: Some(focus_on(program, target)),
+            link: Some(focus_on(program, index, target)),
             source: Some(source(program, &program.functions[target].location)),
             ..Detail::line("", &program.functions[target].qualified)
         });
@@ -1733,13 +1807,16 @@ fn crumbs(program: &Program, request: &ViewRequest) -> Vec<Crumb> {
     }
 }
 
-/// The module directory tree for the sidebar.
-fn navigation(program: &Program, request: &ViewRequest) -> Vec<NavEntry> {
+/// The module directory tree for the sidebar. A module folded into a
+/// utility module is part of that module's entry.
+fn navigation(program: &Program, index: &Index, request: &ViewRequest) -> Vec<NavEntry> {
     let current = match request {
         ViewRequest::Module { path, .. } => Some(path.as_str()),
         _ => None,
     };
-    let mut order: Vec<ModuleId> = (0..program.modules.len()).collect();
+    let mut order: Vec<ModuleId> = (0..program.modules.len())
+        .filter(|&m| index.shown_as[m] == m)
+        .collect();
     order.sort_by_key(|&m| {
         program.modules[m]
             .path
@@ -1766,11 +1843,13 @@ fn navigation(program: &Program, request: &ViewRequest) -> Vec<NavEntry> {
                     public: 0,
                     internal: 0,
                     current: false,
+                    folded: Vec::new(),
                 });
             }
         }
         listed.insert(path.clone());
-        let public = functions_of(program, module)
+        let public = index
+            .functions_in(module)
             .filter(|&f| is_public(program, f))
             .count();
         entries.push(NavEntry {
@@ -1781,35 +1860,49 @@ fn navigation(program: &Program, request: &ViewRequest) -> Vec<NavEntry> {
                 focus: None,
             }),
             public,
-            internal: functions_of(program, module).count() - public,
+            internal: index.functions_in(module).count() - public,
             current: current == Some(path.as_str()),
+            folded: index
+                .folded_into(module)
+                .filter(|&m| m != module)
+                .map(|m| program.modules[m].path.clone())
+                .collect(),
         });
     }
     entries
 }
 
-fn site_list(program: &Program, request: &ViewRequest) -> Vec<SiteEntry> {
-    let focus = match request {
-        ViewRequest::Pointers { focus: Some(key) } => Some(key.as_str()),
-        _ => None,
+/// The indirect calls for the sidebar, and how many were left out: those
+/// made in a utility module, unless the view is that module or in focus on
+/// the call.
+fn site_list(program: &Program, index: &Index, request: &ViewRequest) -> (Vec<SiteEntry>, usize) {
+    let (viewed, focus) = match request {
+        ViewRequest::Module { path, .. } => (program.module_by_path(path), None),
+        ViewRequest::Pointers { focus: Some(key) } => (None, Some(key.as_str())),
+        _ => (None, None),
     };
-    program
-        .indirect_sites
-        .iter()
-        .map(|site| {
-            let key = &program.slots[site.slot].key;
-            SiteEntry {
-                text: site.text.clone(),
-                location: site.site.short(),
-                kind: site.kind.label().to_string(),
-                targets: site.targets.len(),
-                target: ViewRequest::Pointers {
-                    focus: Some(key.clone()),
-                },
-                current: focus == Some(key.as_str()),
-            }
-        })
-        .collect()
+    let mut hidden = 0;
+    let mut sites = Vec::new();
+    for site in &program.indirect_sites {
+        let key = &program.slots[site.slot].key;
+        let current = focus == Some(key.as_str());
+        let module = index.module_of[site.caller];
+        if index.utilities.contains(&module) && viewed != Some(module) && !current {
+            hidden += 1;
+            continue;
+        }
+        sites.push(SiteEntry {
+            text: site.text.clone(),
+            location: site.site.short(),
+            kind: site.kind.label().to_string(),
+            targets: site.targets.len(),
+            target: ViewRequest::Pointers {
+                focus: Some(key.clone()),
+            },
+            current,
+        });
+    }
+    (sites, hidden)
 }
 
 fn status(program: &Program) -> Status {

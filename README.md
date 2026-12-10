@@ -70,8 +70,12 @@ source text instead, so the calls to it show up the same way.
 A module that everything calls, such as logging, fills the picture with
 arrows. Select it and press Treat as utility, or start with
 `--utility logging`. The module moves to a corner, and each caller gets a tag
-with its name. External libraries, such as CMake packages and Rust crates,
-appear the same way. The View menu sets which library tags to show.
+with its name. The modules below its directory become part of it: with `util`
+a utility, `util/math` and `util/text/ascii` have no box of their own, calls
+into them carry the `util` tag, and opening one of them opens `util`. Its
+indirect calls leave the sidebar list until you open the module. External
+libraries, such as CMake packages and Rust crates, appear the same way. The
+View menu sets which library tags to show.
 
 The Libraries panel of the start view lists every library that
 `target_link_libraries` links, even one the code never uses, and every

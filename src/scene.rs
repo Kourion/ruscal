@@ -54,7 +54,9 @@ impl ViewRequest {
 pub struct ViewOptions {
     /// Modules called from almost everywhere, such as logging (module
     /// paths). Their arrows are left out: every box that calls one carries a
-    /// tag with its name instead, and the module sits in the corner.
+    /// tag with its name instead, and the module sits in the corner. The
+    /// modules below one's directory are part of it, and its indirect calls
+    /// leave the sidebar unless the view is the module itself.
     pub utilities: BTreeSet<String>,
     /// Which libraries appear as tags (and in the corner).
     pub libraries: LibraryTags,
@@ -336,6 +338,9 @@ pub struct NavEntry {
     pub public: usize,
     pub internal: usize,
     pub current: bool,
+    /// Modules below this one that are part of it, because it is a utility
+    /// module. Their functions are in the counts.
+    pub folded: Vec<String>,
 }
 
 /// One indirect call site in the sidebar.
@@ -382,6 +387,9 @@ pub struct Scene {
     pub size: [f32; 2],
     pub nav: Vec<NavEntry>,
     pub sites: Vec<SiteEntry>,
+    /// Indirect calls left out of `sites` because a utility module makes
+    /// them.
+    pub sites_hidden: usize,
     pub status: Status,
     pub diagnostics: Vec<String>,
     /// Files import libraries (Python) rather than include them: the
