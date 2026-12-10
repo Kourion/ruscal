@@ -265,6 +265,13 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             intents.push(Intent::Select(None));
         }
+        // egui zooms the window in on Ctrl+= and Ctrl+Plus only. On a Japanese
+        // keyboard + is Shift+;, so browsers there zoom in on Ctrl+;, as they
+        // do on Ctrl+= with a US keyboard. Under WSLg such a keyboard often
+        // gets a US keymap, where Shift+; is not + at all.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Semicolon)) {
+            egui::gui_zoom::zoom_in(&ctx);
+        }
         let bar = egui::Frame::new()
             .fill(theme::PANEL)
             .inner_margin(egui::Margin::symmetric(10, 7));
