@@ -56,7 +56,9 @@ sample in `examples/pantry`.
   call in the sidebar to see what it can reach.
 
 Click a box for details. Drag to pan, scroll to zoom, double-click empty space
-to fit, and press `Alt+Left` to go back.
+to fit, and press `Alt+Left` to go back. `Ctrl+-` and `Ctrl++` make the whole
+window smaller and larger (`Ctrl+=` and `Ctrl+;` also enlarge it, for US and
+Japanese keyboards), and `Ctrl+0` resets it.
 
 A call that the compiler could not resolve, for example in an inactive
 `#ifdef` block or in a file whose headers were not found, still shows up when
