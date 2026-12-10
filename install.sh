@@ -4,11 +4,11 @@
 # or in $RUSCAL_BIN_DIR, and adds that directory to PATH in your shell's
 # startup file when it is not there.
 #
-# What it needs: Rust, installed with rustup when cargo is missing; a C
-# compiler, to build; clang, whose libclang reads C++ projects; and the
-# OpenGL, X11, Wayland and xkbcommon libraries the window opens. apt, dnf or
-# pacman installs the system packages that are missing, with sudo. Set
-# RUSCAL_SKIP_PACKAGES=1 to install them yourself.
+# What it needs: Rust, installed with rustup when cargo is missing; the C
+# compiler cc, to build, whatever CC names; clang, whose libclang reads C++
+# projects; and the OpenGL, X11, Wayland and xkbcommon libraries the window
+# opens. apt, dnf or pacman installs the system packages that are missing,
+# with sudo. Set RUSCAL_SKIP_PACKAGES=1 to install them yourself.
 #
 # Run it again after pulling changes to rebuild and replace the binary.
 set -euo pipefail
@@ -79,7 +79,13 @@ elif command -v rustup >/dev/null 2>&1; then
 fi
 
 echo "building ruscal; the first build takes a few minutes"
-cargo build --release --locked
+# cc links ruscal, so cc also compiles its C parts (tree-sitter and its Python
+# grammar), and c++ any C++, even when CC or CXX names another compiler:
+# Intel's icx, for one, turns memcpy into calls to its own runtime
+# (_intel_fast_memcpy), which cc does not link. The cc crate reads CC_<host>
+# before HOST_CC and CC.
+host="$(rustc -vV | sed -n 's/^host: //p')"
+env "CC_$host=cc" "CXX_$host=c++" cargo build --release --locked
 mkdir -p "$BIN_DIR"
 install -m 755 target/release/ruscal "$BIN_DIR/ruscal"
 echo "installed $BIN_DIR/ruscal"

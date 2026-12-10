@@ -30,6 +30,9 @@ a few minutes; run it again after pulling changes.
   that are missing, using `sudo`. With another package manager, or to install
   them yourself, set `RUSCAL_SKIP_PACKAGES=1`; `install.sh` lists the
   packages for each.
+- The build compiles ruscal's C parts with `cc`, the compiler that links
+  ruscal, even when `CC` names another compiler, such as Intel's `icx` in a
+  oneAPI container.
 
 ## Use
 
