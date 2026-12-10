@@ -20,18 +20,54 @@
 //! (`View::corner_from`), for the corner. In the overview a module that
 //! includes a library's headers but calls nothing in it carries an
 //! include-only tag, and every library the build links is listed, used or
-//! not. A module view lists the libraries the module's files include.
+//! not. A module view lists the libraries the module's files include. For a
+//! Python program the same reads "imported" and "declared" ([`Words`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::model::{
-    CallKind, FlowSource, FunctionId, FunctionKind, LibraryInclude, Location, ModuleId, Program,
-    SlotId, SlotKind, Visibility,
+    CallKind, FlowSource, FunctionId, FunctionKind, Language, LibraryInclude, Location, ModuleId,
+    Program, SlotId, SlotKind, Visibility,
 };
 use crate::scene::{
     Crumb, Detail, Edge, EdgeStyle, LibraryTags, NavEntry, Node, NodeRole, Scene, SiteEntry,
     SourceRef, Status, Strand, Tag, TagKind, ViewOptions, ViewRequest,
 };
+
+/// How the views word what files do with a library: C++ files include its
+/// headers and the build links it; Python files import its modules and the
+/// project declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Words {
+    imports: bool,
+}
+
+impl Words {
+    fn of(program: &Program) -> Self {
+        Words {
+            imports: program.languages.contains(&Language::Python),
+        }
+    }
+
+    /// "included" / "imported".
+    fn included(self) -> &'static str {
+        if self.imports { "imported" } else { "included" }
+    }
+
+    /// "include" / "import".
+    fn include(self) -> &'static str {
+        if self.imports { "import" } else { "include" }
+    }
+
+    /// For a library the build files name but nothing uses.
+    fn unused(self) -> &'static str {
+        if self.imports {
+            "declared, not used"
+        } else {
+            "linked, not used"
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -103,6 +139,7 @@ pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) ->
         sites: site_list(program, &request),
         status: status(program),
         diagnostics: program.diagnostics.iter().map(diagnostic_line).collect(),
+        imports: Words::of(program).imports,
         view: request,
     };
     View {
@@ -424,13 +461,19 @@ impl<'p> Builder<'p> {
                 (true, true) => 2,
             };
             let include_only = draft.include_only().count();
+            let words = Words::of(program);
             let subtitle = match (draft.users.len(), self.includes_by_box) {
-                (0, _) if draft.includers.is_empty() => "linked, not used".to_string(),
-                (0, true) => format!("included by {}, no calls", plural(include_only, "module")),
-                (0, false) => "included, no calls".to_string(),
+                (0, _) if draft.includers.is_empty() => words.unused().to_string(),
+                (0, true) => format!(
+                    "{} by {}, no calls",
+                    words.included(),
+                    plural(include_only, "module")
+                ),
+                (0, false) => format!("{}, no calls", words.included()),
                 (users, true) if include_only > 0 => format!(
-                    "used by {} · {include_only} include only",
-                    plural(users, unit)
+                    "used by {} · {include_only} {} only",
+                    plural(users, unit),
+                    words.include()
                 ),
                 (users, _) => format!("used by {}", plural(users, unit)),
             };
@@ -477,7 +520,7 @@ impl<'p> Builder<'p> {
             n.size[0] = n.size[0].max(wanted.min(TAG_WIDTH_CAP)).max(widest + 24.0);
             n.tags = tags
                 .into_iter()
-                .map(|((kind, label), draft)| tag(kind, label, draft))
+                .map(|((kind, label), draft)| tag(kind, label, draft, Words::of(self.program)))
                 .collect();
             // Include-only tags after the others, so "+N" hides them first.
             n.tags.sort_by_key(|t| t.include_only);
@@ -1058,8 +1101,13 @@ fn function_title(program: &Program, function: FunctionId) -> String {
         },
         FunctionKind::StaticInit => f.qualified.clone(),
         _ => {
-            let parts: Vec<&str> = f.qualified.split("::").collect();
-            parts[parts.len().saturating_sub(2)..].join("::")
+            let separator = if f.location.file.ends_with(".py") {
+                "."
+            } else {
+                "::"
+            };
+            let parts: Vec<&str> = f.qualified.split(separator).collect();
+            parts[parts.len().saturating_sub(2)..].join(separator)
         }
     }
 }
@@ -1098,7 +1146,7 @@ pub fn tag_width(label: &str, include_only: bool) -> f32 {
 /// The tag for one utility module (`kind` 0) or library (`kind` 1) on one
 /// box. A library the box includes but does not call gets an include-only
 /// tag, whose tooltip lists the includes instead of the functions called.
-fn tag(kind: u8, label: String, draft: TagDraft) -> Tag {
+fn tag(kind: u8, label: String, draft: TagDraft, words: Words) -> Tag {
     let include_only = draft.calls == 0 && !draft.includes.is_empty();
     let (kind, what) = if kind == 0 {
         (TagKind::Utility, "utility module")
@@ -1115,6 +1163,8 @@ fn tag(kind: u8, label: String, draft: TagDraft) -> Tag {
         let missing = draft.includes.iter().any(|(_, _, found)| !found);
         let why = if missing {
             "included, but its header was not found, so calls into it are unknown"
+        } else if words.imports {
+            "imported, nothing in it called"
         } else {
             "included, nothing in it called"
         };
@@ -1156,9 +1206,14 @@ fn library_details(
     includes_by_box: bool,
 ) -> Vec<Detail> {
     let mut details = Vec::new();
+    let words = Words::of(program);
     let linked = &program.libraries[library].linked_as;
     if !linked.is_empty() {
-        details.push(Detail::heading("Linked by the build as"));
+        details.push(Detail::heading(if words.imports {
+            "Declared by the project as"
+        } else {
+            "Linked by the build as"
+        }));
         details.extend(linked.iter().map(|name| Detail::line("", name)));
     }
     if !draft.users.is_empty() {
@@ -1167,14 +1222,20 @@ fn library_details(
     let include_only: Vec<&String> = draft.include_only().collect();
     if includes_by_box && !include_only.is_empty() {
         details.push(Detail::heading(format!(
-            "Included without calls by ({})",
+            "{} without calls by ({})",
+            if words.imports {
+                "Imported"
+            } else {
+                "Included"
+            },
             include_only.len()
         )));
         details.extend(include_only.iter().map(|user| Detail::line("", user)));
     }
     if !draft.includes.is_empty() {
         details.push(Detail::heading(format!(
-            "Includes ({})",
+            "{} ({})",
+            if words.imports { "Imports" } else { "Includes" },
             draft.includes.len()
         )));
         for include in draft.includes.iter().take(MAX_DETAIL_LINES) {
@@ -1194,7 +1255,7 @@ fn library_details(
     if draft.users.is_empty() && draft.includes.is_empty() {
         details.push(Detail::line(
             "",
-            "Nothing in the project includes or calls it.",
+            &format!("Nothing in the project {}s or calls it.", words.include()),
         ));
     }
     details
@@ -1237,6 +1298,7 @@ fn kind_text(program: &Program, function: FunctionId) -> String {
         FunctionKind::Constructor => "constructor",
         FunctionKind::Destructor => "destructor",
         FunctionKind::Lambda => "lambda",
+        FunctionKind::StaticInit if f.location.file.ends_with(".py") => "module code",
         FunctionKind::StaticInit => "static initialisation",
     };
     let visibility = if f.visibility == Visibility::Public {
@@ -1440,7 +1502,8 @@ fn module_details(program: &Program, index: &Index, module: ModuleId) -> Vec<Det
         .collect();
     if !includes.is_empty() {
         details.push(Detail::heading(format!(
-            "Libraries included ({})",
+            "Libraries {} ({})",
+            Words::of(program).included(),
             includes.len()
         )));
         for include in includes.into_iter().take(MAX_DETAIL_LINES) {

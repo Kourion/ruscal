@@ -9,8 +9,10 @@ document follows that path through the code.
 ruscal runs four threads:
 
 1. The watcher collects file events and sends batches of changed files.
-2. The analysis thread owns libclang and rust-analyzer. It turns each batch
-   into a `model::Program`.
+2. The analysis thread owns libclang, rust-analyzer and the Python parser.
+   It waits for the languages to analyse, which the window asks for when a
+   folder holds a Python project next to a C++ or Rust one, then turns each
+   batch into a `model::Program`.
 3. The graph thread turns the latest program and the latest request into a
    laid-out `scene::Scene`.
 4. The window runs on the main thread. It draws scenes and sends requests,
@@ -30,7 +32,7 @@ The modules talk only through two plain-data contracts, `model` and `scene`.
 | `model` | contract from analysis to graph: modules, functions, calls, slots, flows, library calls | none |
 | `scene` | contract between graph and window: requests, boxes, edges, tags, panels, inspector text | none |
 | `watcher` | debounced batches of changed files, from inotify or polling | logging |
-| `analysis/` | turns a C++ or Rust project into a `model::Program` | model, logging |
+| `analysis/` | turns a C++, Rust or Python project into a `model::Program` | model, logging |
 | `graph/` | turns a program and a request into a `scene::Scene` | model, scene, logging |
 | `ui/` | the window | scene, palette, logging |
 | `palette` | colours, independent of any renderer | scene |
@@ -41,13 +43,15 @@ The modules talk only through two plain-data contracts, `model` and `scene`.
 A module group has parts that make sense alone. Its `mod.rs` puts them in
 sequence.
 
-- `analysis/`: `project` finds the C++ files with their compiler flags and the
-  Cargo manifest. `cmake` reads which libraries the CMake files find and
-  link. `extract` turns C++ into facts and is the only user of
-  libclang. `rust` turns Rust into facts and is the only user of
-  rust-analyzer. `link` merges the facts and calls `points_to`, a solver over
-  integers that knows neither language. `facts` is the vocabulary between
-  them.
+- `analysis/`: `project` tells which languages a folder holds, and finds the
+  C++ files with their compiler flags, the Cargo manifest and the Python
+  files. `cmake` reads which libraries the CMake files find and link, and
+  `pyproject` the libraries a Python project declares. `extract` turns C++
+  into facts and is the only user of libclang. `rust` turns Rust into facts
+  and is the only user of rust-analyzer. `python/` turns Python into facts,
+  in steps its `mod.rs` lists, and is the only user of tree-sitter. `link`
+  merges the facts and calls `points_to`, a solver over integers that knows
+  no language. `facts` is the vocabulary between them.
 - `graph/`: `views` decides what a view shows. `layout` places boxes and routes
   edges. `labels` places the call counts. `mod.rs` runs the loop and places the
   tags and the corner panels.
@@ -177,6 +181,27 @@ code takes about 15 seconds, and later edits take 0.5 to 2 seconds.
 
 ![Function values in the Rust sample](docs/rust-pointers.png)
 
+## Python analysis
+
+tree-sitter parses every `.py` file outside virtual environments and package
+directories; after a change only the changed files are parsed again. A
+package, a folder with an `__init__.py`, is a module named after its import
+name (`src/pantry/kitchen` is `pantry/kitchen`), and its `__init__.py`
+decides what is public.
+
+`python` learns the classes of objects from constructor calls, `self`,
+`super()`, annotations and return values, and walks the code three times:
+two passes let these types settle across files, the third records the facts.
+A call on an object of known class is virtual; one on an object of unknown
+class reaches every project method of that name (a dependent call), unless
+built-in types have one or more than 8 classes define one. Function values
+in variables, attributes and containers make indirect calls, as in C++ and
+Rust.
+
+Imports of a library are its includes, and the window calls them
+"imported". `pyproject` reads the declared libraries from `pyproject.toml`,
+`uv.lock` and `uv.toml` and keeps every library any of them names.
+
 ## Calls found by name
 
 The compilers resolve only the code they compile. A file that does not
@@ -259,6 +284,8 @@ Each call into code outside the project records only the library name.
   (`vcpkg_installed/`, `_deps/`) is outside the project.
 - Rust uses the crate, named after the direct dependency it comes through. The
   standard library crates are all `std`.
+- Python uses the declared library the import belongs to, else its
+  top-level package. The standard library is `std`.
 
 `cmake` reads the names from every `CMakeLists.txt` and `*.cmake` file
 outside build directories, without running CMake: the packages of
@@ -365,7 +392,11 @@ function pointers pushed through a `&mut Vec`, a static table of `fn`
 pointers, a returned function pointer, closures in generic parameters and
 struct fields, calls inside a macro and test code.
 
-`cargo test` checks that both samples resolve every indirect call to the right
+`examples/pantry` is a Python kitchen: packages with and without `__all__`,
+an abstract base class, a dict of functions, callbacks and lambdas, and
+three dependency files that each declare libraries the others do not.
+
+`cargo test` checks that the samples resolve every indirect call to the right
 functions. `docs/examples/` holds draw.io exports of both samples and of
 ruscal's own code, and `docs/ruscal-report.txt` is the `--report` output for
 ruscal itself.
@@ -373,7 +404,7 @@ ruscal itself.
 ## Development
 
 ```bash
-cargo test                                   # analysis, layout, export and both samples
+cargo test                                   # analysis, layout, export and the samples
 cargo test stress -- --ignored --nocapture   # layout on 3,000 random graphs
 cargo clippy
 ```

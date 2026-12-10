@@ -1,8 +1,8 @@
 # ruscal
 
-ruscal draws the call graph of a C++20 or Rust project. It groups functions by
-module, follows calls through function pointers and closures, updates while
-you edit, and exports any view to draw.io.
+ruscal draws the call graph of a C++20, Rust or Python project. It groups
+functions by module, follows calls through function pointers and closures,
+updates while you edit, and exports any view to draw.io.
 
 | Modules | One module | Function pointers |
 |---|---|---|
@@ -18,28 +18,33 @@ rustup component add rust-src                                     # for Rust pro
 sudo apt install build-essential clang libclang-dev               # for C++ projects
 sudo apt install libgl1 libegl1 libxkbcommon-x11-0 libwayland-client0 \
                  libwayland-egl1 libx11-6 libxcursor1 libxrandr2 libxi6
-cargo build --release
+./install.sh
 ```
 
-The first build takes a few minutes.
+`install.sh` builds ruscal, copies it to `~/.local/bin/ruscal` (or the
+directory given as its argument) and adds that directory to `PATH` in your
+shell's profile when needed. The first build takes a few minutes; run it
+again after pulling changes. Python projects need no clang.
 
 ## Use
 
 ```bash
-./target/release/ruscal path/to/project
+ruscal path/to/project
 ```
 
-ruscal reads `compile_commands.json` for C++ when the project has one, and
-`Cargo.toml` for Rust. C++ sources can end in `.cpp`, `.cc` or `.cxx`, and
+ruscal reads `compile_commands.json` for C++ when the project has one,
+`Cargo.toml` for Rust, and the `.py` files for Python. C++ sources can end in `.cpp`, `.cc` or `.cxx`, and
 headers in `.h`, `.hpp` or `.hh`. A C++ module is a directory. ruscal also
 understands split layouts, where public headers sit in `include/<module>` and
 sources in `src/<module>`, at the root or inside a component such as
 `googletest/`. Try the C++
 sample in `examples/hearth`, the same program in the split layout in
-`examples/hearth-split`, or the Rust sample in `examples/kiln`.
+`examples/hearth-split`, the Rust sample in `examples/kiln`, or the Python
+sample in `examples/pantry`.
 
-- The start view shows one box per module. A module is a directory in C++ and
-  a Rust module in Rust.
+- The start view shows one box per module. A module is a directory in C++, a
+  Rust module in Rust, and a package, a folder with an `__init__.py`, in
+  Python.
 - Double-click a module to see its functions and what they call.
 - Double-click a function to keep only what it reaches.
 - Function pointers, in the top bar, shows where function values flow. Pick a
@@ -98,6 +103,7 @@ open in draw.io as editable diagrams.
 | `--open VIEW` | start in `modules`, `module:<path>` or `pointers` |
 | `--utility MODULE` | show this module as tags, repeatable |
 | `--libraries none\|added\|all` | which library tags to show, `added` by default |
+| `--language LANG` | analyse `cpp`, `rust` or `python`, repeatable |
 | `--report` | print the call graph as text and exit |
 | `--export FILE` | save the `--open` view as `.svg` or `.png` and exit |
 | `--compile-commands FILE` | use this compilation database |
@@ -117,9 +123,33 @@ open in draw.io as editable diagrams.
   such as one built on Windows, is ignored, and the log says so.
 - Without a database ruscal scans the root and skips build directories: those
   named `build`, `out` or `target`, and those that hold `CMakeCache.txt`,
-  `build.ninja` or `compile_commands.json`.
+  `build.ninja` or `compile_commands.json`. For Python it also skips virtual
+  environments (folders with a `pyvenv.cfg`), `site-packages`,
+  `dist-packages` and `__pycache__`.
 - A project under `/mnt/c` updates once a second, because WSL sends no file
   events there.
+
+## Python projects
+
+A module is a package: a folder with an `__init__.py`, with the files of
+folders inside it that have none, named after its import name
+(`src/pantry/kitchen` is `pantry/kitchen`). Files outside every package
+belong to the root module. A package's `__init__.py` decides what is public:
+the names in its `__all__`, or without one every name not starting with `_`.
+
+Libraries are what `pyproject.toml`, `uv.lock` and `uv.toml` declare, all
+three together. A library declared but never imported is "declared, not
+used"; a module that imports a library and calls nothing in it gets the
+faint "imported" tag.
+
+ruscal follows imports, constructor calls, `self`, `super()`, annotations and
+the functions and lambdas stored in variables, attributes and containers. A
+method call on an object of unknown class reaches every project method of
+that name, drawn as a dependent call.
+
+When a folder holds a Python project and a C++ or Rust project, ruscal asks
+on opening which one to analyse. `--language` answers ahead of time;
+`--report` and `--export` need it then.
 
 ## Rust projects
 

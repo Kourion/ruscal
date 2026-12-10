@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::model::{CallKind, FlowSource, FunctionId, Program, Visibility};
+use crate::model::{CallKind, FlowSource, FunctionId, Language, Program, Visibility};
 
 pub fn render(program: &Program) -> String {
     let mut out = String::new();
@@ -110,13 +110,14 @@ fn libraries(program: &Program, out: &mut String) {
         uses.entry(key).or_default();
     }
     let include_only = uses.values().any(BTreeSet::is_empty);
+    let imports = program.languages.contains(&Language::Python);
     let _ = writeln!(
         out,
         "LIBRARIES (module -> library: distinct library functions called{})",
-        if include_only {
-            ", i: included, nothing called"
-        } else {
-            ""
+        match (include_only, imports) {
+            (false, _) => "",
+            (true, false) => ", i: included, nothing called",
+            (true, true) => ", i: imported, nothing called",
         }
     );
     let mut current = String::new();
@@ -149,8 +150,9 @@ fn libraries(program: &Program, out: &mut String) {
     if !unused.is_empty() {
         let _ = write!(
             out,
-            "{}  linked, not used: {}",
+            "{}  {}, not used: {}",
             if current.is_empty() { "" } else { "\n" },
+            if imports { "declared" } else { "linked" },
             unused.join(", ")
         );
     }

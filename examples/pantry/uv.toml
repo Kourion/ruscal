@@ -1,0 +1,1 @@
+constraint-dependencies = ["urllib3<2"]

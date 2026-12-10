@@ -275,6 +275,7 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
     Program {
         generation,
         root: root.to_path_buf(),
+        languages: Vec::new(),
         modules,
         functions,
         calls,

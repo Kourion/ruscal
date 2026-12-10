@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{bounded, unbounded};
 
 fn main() {
     let args = cli::parse();
@@ -41,19 +41,19 @@ fn main() {
 
     let root = args.root.clone().unwrap_or_else(|| PathBuf::from("."));
     let root = root.canonicalize().unwrap_or(root);
+    let (options, languages) = match view_options(&args).and_then(|o| Ok((o, languages(&args)?))) {
+        Ok(chosen) => chosen,
+        Err(message) => {
+            eprintln!("ruscal: {message}");
+            std::process::exit(2);
+        }
+    };
     let settings = analysis::Settings {
         root: root.clone(),
         compile_commands: args.compile_commands.clone(),
         extra_args: args.extra_args.clone(),
         exclude: args.exclude.clone(),
-    };
-
-    let options = match view_options(&args) {
-        Ok(options) => options,
-        Err(message) => {
-            eprintln!("ruscal: {message}");
-            std::process::exit(2);
-        }
+        languages,
     };
 
     if args.report || args.export.is_some() {
@@ -86,7 +86,32 @@ fn main() {
         crate::warn!("live updates disabled: {message}");
     }
 
-    analysis::spawn(settings, changes_rx, analysis_tx);
+    // The languages to analyse: given, the only ones there, or asked for.
+    let (languages_tx, languages_rx) = bounded(1);
+    let mut question = None;
+    if settings.languages.is_empty() {
+        let found = analysis::detect(&settings);
+        let mut choices = analysis::choices(&found);
+        if choices.len() > 1 {
+            question = Some(ui::Question {
+                title: "Which part should ruscal analyse?".to_string(),
+                text: format!(
+                    "{} holds a {} project. Python is analysed on its own.",
+                    root.display(),
+                    model::Language::list(&found)
+                ),
+                options: choices.iter().map(|c| model::Language::list(c)).collect(),
+                answer: Box::new(move |index| {
+                    let _ = languages_tx.send(choices.swap_remove(index));
+                }),
+            });
+        } else {
+            let _ = languages_tx.send(choices.pop().unwrap_or_default());
+        }
+    } else {
+        let _ = languages_tx.send(settings.languages.clone());
+    }
+    analysis::spawn(settings, languages_rx, changes_rx, analysis_tx);
 
     let first_view = match args.open.as_deref().map(scene::ViewRequest::parse) {
         Some(Some(view)) => view,
@@ -133,12 +158,29 @@ fn main() {
         options,
         open_source,
         export: exporter,
+        question,
     };
     if let Err(message) = ui::run(settings, scenes_rx, requests_tx, waker) {
         eprintln!("ruscal: {message}");
         std::process::exit(1);
     }
     drop(watch);
+}
+
+/// `--language`, checked.
+fn languages(args: &cli::Args) -> Result<Vec<model::Language>, String> {
+    let mut languages = Vec::new();
+    for text in &args.languages {
+        for part in text.split(',').filter(|p| !p.trim().is_empty()) {
+            let language = model::Language::parse(part)
+                .ok_or(format!("--language {part:?}: expected cpp, rust or python"))?;
+            if !languages.contains(&language) {
+                languages.push(language);
+            }
+        }
+    }
+    analysis::check_languages(&languages)?;
+    Ok(languages)
 }
 
 /// `--report` and `--export`: analyse once, write, exit.

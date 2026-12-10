@@ -4,14 +4,15 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-/// Static call-graph explorer for C++20 and Rust projects.
+/// Static call-graph explorer for C++20, Rust and Python projects.
 ///
-/// Modules are the project's directories (C++) or Rust modules (with a
-/// Cargo.toml in the root). The overview shows which modules call which; each
-/// module opens into its public interface, its internal functions and the
-/// calls that leave it. Calls through function pointers, member pointers,
-/// std::function, closures, dyn Fn and generic parameters are resolved by
-/// tracking where function values flow.
+/// Modules are the project's directories (C++), Rust modules (with a
+/// Cargo.toml in the root) or Python packages (directories with an
+/// __init__.py). The overview shows which modules call which; each module
+/// opens into its public interface, its internal functions and the calls that
+/// leave it. Calls through function pointers, member pointers, std::function,
+/// closures, dyn Fn, generic parameters, Python callbacks and lambdas are
+/// resolved by tracking where function values flow.
 #[derive(Debug, Parser)]
 #[command(name = "ruscal", version)]
 pub struct Args {
@@ -29,6 +30,12 @@ pub struct Args {
     /// Directory name to skip when scanning for sources (repeatable).
     #[arg(long, value_name = "DIR")]
     pub exclude: Vec<String>,
+
+    /// Language to analyse: cpp, rust or python (repeatable). C++ and Rust
+    /// are analysed together, Python on its own. Needed by --report and
+    /// --export for a directory with Python and C++ or Rust; the window asks.
+    #[arg(long = "language", value_name = "LANG")]
+    pub languages: Vec<String>,
 
     /// View to start in: "modules", "module:<dir>[#<qualified function>]" or
     /// "pointers[#<file:line>]", e.g. --open "module:core#krn::core::Scheduler::tick".
@@ -48,8 +55,8 @@ pub struct Args {
     pub utility: Vec<String>,
 
     /// Which libraries appear as tags on their callers (and in the corner):
-    /// none, added (CMake packages, include directories, Rust crates) or all
-    /// (also std and libc).
+    /// none, added (CMake packages, include directories, Rust crates, Python
+    /// packages) or all (also std and libc, and Python's standard library).
     #[arg(long, value_name = "WHICH", default_value = "added")]
     pub libraries: String,
 

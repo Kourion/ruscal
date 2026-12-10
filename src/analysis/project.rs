@@ -1,6 +1,7 @@
 //! Finds what to analyse: the translation units of the C++ part and the
-//! compiler arguments to parse each of them with, and the Cargo manifest of
-//! the Rust part.
+//! compiler arguments to parse each of them with, the Cargo manifest of the
+//! Rust part, and the source files of the Python part. [`detect`] says which
+//! of the three a directory holds.
 //!
 //! C++ arguments come from a `compile_commands.json` when one is given or
 //! found (in the root or in `build/`); otherwise every source file under the
@@ -9,6 +10,10 @@
 //! directories next to each source (`src/devices/include`) are added too, and
 //! what vcpkg installed into the project with `-isystem`. A `Cargo.toml` in
 //! the root makes the project (also) a Rust project.
+//!
+//! A Python project is one with a Python manifest in the root
+//! (`pyproject.toml`, `uv.lock`, `setup.py`, …) or a package, a directory
+//! with `__init__.py`. Without C++ or Rust, any `.py` file makes one.
 
 use std::path::{Path, PathBuf};
 
@@ -16,18 +21,39 @@ use serde_json::Value;
 
 use super::cmake;
 use super::facts::{BuildLibrary, TuSpec, is_header};
+use crate::model::Language;
 
 /// C++ source extensions, matched without regard to case. Only `.C` is
 /// matched exactly, since `.c` is a C file.
 const SOURCE_EXTENSIONS: &[&str] = &["cpp", "cc", "cxx", "c++", "cp", "C"];
 /// Directory names never scanned (in addition to hidden directories and
 /// [`PACKAGE_DIRS`]).
-const SKIPPED_DIRS: &[&str] = &["build", "out", "target", "CMakeFiles"];
+const SKIPPED_DIRS: &[&str] = &["build", "out", "target", "CMakeFiles", "__pycache__"];
 /// Directories a package manager fills with other projects' code: a vcpkg
 /// checkout (`vcpkg/installed`, `vcpkg/buildtrees`), vcpkg's manifest-mode
 /// install tree, CMake's `FetchContent` sources. What lies below them is a
 /// library, even inside the project root.
-const PACKAGE_DIRS: &[&str] = &["vcpkg", "vcpkg_installed", "_deps", "node_modules"];
+const PACKAGE_DIRS: &[&str] = &[
+    "vcpkg",
+    "vcpkg_installed",
+    "_deps",
+    "node_modules",
+    "site-packages",
+    "dist-packages",
+    "__pypackages__",
+];
+/// Files in the root that make the directory a Python project.
+const PYTHON_MANIFESTS: &[&str] = &[
+    "pyproject.toml",
+    "uv.lock",
+    "uv.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "Pipfile",
+];
+/// Dependency files the Python analysis reads.
+pub const PYTHON_DEPENDENCY_FILES: &[&str] = &["pyproject.toml", "uv.lock", "uv.toml"];
 
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -48,14 +74,82 @@ pub fn is_source(path: &Path) -> bool {
     has_extension(path, SOURCE_EXTENSIONS)
 }
 
+/// Python sources. Stubs (`.pyi`) only describe what a source defines.
+pub fn is_python(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "py")
+}
+
 /// Whether a change to this file can change the analysis result.
 pub fn is_relevant(path: &Path) -> bool {
     is_source(path)
         || is_header(path)
         || has_extension(path, &["rs"])
+        || is_python(path)
         || path.file_name().is_some_and(|n| {
-            n == "compile_commands.json" || n == "Cargo.toml" || is_cmake_file(&n.to_string_lossy())
+            let name = n.to_string_lossy();
+            n == "compile_commands.json"
+                || n == "Cargo.toml"
+                || is_cmake_file(&name)
+                || PYTHON_DEPENDENCY_FILES.contains(&name.as_ref())
         })
+}
+
+/// The languages of the project at `root`: C++ when there are C++ sources,
+/// Rust with a `Cargo.toml` in the root, Python with a Python manifest in the
+/// root or a package anywhere, or with `.py` files and nothing else.
+pub fn detect(root: &Path, exclude: &[String]) -> Vec<Language> {
+    let mut cpp = false;
+    let mut package = false;
+    let mut python_files = false;
+    walk_files(root, exclude, &mut |path| {
+        if is_source(path) {
+            cpp = true;
+        } else if is_python(path) {
+            python_files = true;
+            package |= path.file_name().is_some_and(|n| n == "__init__.py");
+        }
+    });
+    let rust = root.join("Cargo.toml").is_file();
+    let manifest = PYTHON_MANIFESTS.iter().any(|m| root.join(m).is_file());
+    let python = manifest || package || (python_files && !cpp && !rust);
+    [
+        (cpp, Language::Cpp),
+        (rust, Language::Rust),
+        (python, Language::Python),
+    ]
+    .into_iter()
+    .filter_map(|(found, language)| found.then_some(language))
+    .collect()
+}
+
+/// The sets of languages that can be analysed, of those found: all of them,
+/// or Python on its own and the others together.
+pub fn choices(found: &[Language]) -> Vec<Vec<Language>> {
+    let others: Vec<Language> = found
+        .iter()
+        .copied()
+        .filter(|l| *l != Language::Python)
+        .collect();
+    if found.contains(&Language::Python) && !others.is_empty() {
+        vec![vec![Language::Python], others]
+    } else if found.is_empty() {
+        Vec::new()
+    } else {
+        vec![found.to_vec()]
+    }
+}
+
+/// Every Python source below the root, sorted, outside build directories,
+/// virtual environments and package managers' directories.
+pub fn python_files(root: &Path, exclude: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_files(root, exclude, &mut |path| {
+        if is_python(path) {
+            out.push(path.to_path_buf());
+        }
+    });
+    out.sort();
+    out
 }
 
 /// `CMakeLists.txt` or a `*.cmake` file.
@@ -67,6 +161,7 @@ fn is_cmake_file(name: &str) -> bool {
 pub fn is_skipped_dir(name: &str, extra: &[String]) -> bool {
     name.starts_with('.')
         || name.starts_with("cmake-build")
+        || name.ends_with(".egg-info")
         || SKIPPED_DIRS.contains(&name)
         || PACKAGE_DIRS.contains(&name)
         || extra.iter().any(|e| e == name)
@@ -372,8 +467,12 @@ fn find_database(root: &Path) -> Option<PathBuf> {
 
 /// Whether a directory is a build directory, whatever it is called: CMake or
 /// Ninja output, or a compilation database that is a file of its own (not a
-/// symlink to one elsewhere) beside no `CMakeLists.txt`.
+/// symlink to one elsewhere) beside no `CMakeLists.txt`. A Python virtual
+/// environment (`venv/`, with its `pyvenv.cfg`) is skipped the same way.
 fn is_build_dir(dir: &Path) -> bool {
+    if dir.join("pyvenv.cfg").is_file() {
+        return true;
+    }
     let database = dir.join("compile_commands.json");
     let own_database = database
         .symlink_metadata()

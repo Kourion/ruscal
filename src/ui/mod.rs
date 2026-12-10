@@ -43,6 +43,19 @@ pub struct Settings {
     pub options: ViewOptions,
     pub open_source: Option<SourceOpener>,
     pub export: Exporter,
+    /// Asked in a popup as soon as the window opens.
+    pub question: Option<Question>,
+}
+
+/// A question the window asks before anything else, such as which of the
+/// project's languages to analyse.
+pub struct Question {
+    pub title: String,
+    pub text: String,
+    /// One button each.
+    pub options: Vec<String>,
+    /// Called once, with the index of the option chosen.
+    pub answer: Box<dyn FnOnce(usize)>,
 }
 
 /// How long a notice stays in the top bar.
@@ -87,6 +100,7 @@ struct App {
     log_open: bool,
     export: Exporter,
     notice: Option<(shell::Notice, Instant)>,
+    question: Option<Question>,
 }
 
 impl App {
@@ -97,6 +111,7 @@ impl App {
             options: settings.options,
             open_source: settings.open_source,
             export: settings.export,
+            question: settings.question,
             notice: None,
             scene: Arc::new(Scene::default()),
             selection: None,
@@ -200,6 +215,39 @@ impl App {
     }
 }
 
+impl App {
+    /// Shows the open question until one of its options is chosen.
+    fn ask(&mut self, ctx: &egui::Context) {
+        let Some(question) = &self.question else {
+            return;
+        };
+        let mut chosen = None;
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18));
+        egui::Modal::new(egui::Id::unique("question"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading(&question.title);
+                ui.add_space(6.0);
+                ui.label(&question.text);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    for (index, option) in question.options.iter().enumerate() {
+                        if ui.button(option).clicked() {
+                            chosen = Some(index);
+                        }
+                    }
+                });
+            });
+        if let Some(index) = chosen
+            && let Some(question) = self.question.take()
+        {
+            info!("chose {}", question.options[index]);
+            (question.answer)(index);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(scene) = self.scenes.try_recv() {
@@ -276,6 +324,7 @@ impl eframe::App for App {
         for intent in intents {
             self.apply(intent, &ctx);
         }
+        self.ask(&ctx);
         // Keeps the "updated … ago" text and the spinner moving.
         ctx.request_repaint_after(Duration::from_millis(if scene.status.busy {
             100
