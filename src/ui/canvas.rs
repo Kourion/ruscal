@@ -4,6 +4,8 @@
 //! - click selects a node or edge, double-click opens a node's view,
 //!   double-click on empty space fits the graph to the window
 //! - hovering a node highlights its edges and shows its full name
+//! - when the window's scale changes, the graph grows or shrinks with
+//!   everything else, around the middle of the view
 //!
 //! The canvas owns only the camera; selection lives in the app.
 
@@ -29,6 +31,8 @@ pub struct Canvas {
     offset: Vec2,
     zoom: f32,
     fit_pending: bool,
+    /// The window's scale and the canvas size in the last frame.
+    last_frame: Option<(f32, Vec2)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,6 +47,7 @@ impl Canvas {
             offset: Vec2::ZERO,
             zoom: 1.0,
             fit_pending: true,
+            last_frame: None,
         }
     }
 
@@ -62,6 +67,7 @@ impl Canvas {
         let rect = response.rect;
         painter.rect_filled(rect, CornerRadius::ZERO, theme::CANVAS);
 
+        self.follow_scale(ui.ctx().zoom_factor(), rect);
         if self.fit_pending && rect.width() > 10.0 && !scene.nodes.is_empty() {
             self.fit(rect, scene);
             self.fit_pending = false;
@@ -175,6 +181,17 @@ impl Canvas {
             .clamp(MIN_ZOOM, 1.2);
         self.zoom = zoom;
         self.offset = (rect.size() - Vec2::new(width, height) * zoom) / 2.0;
+    }
+
+    /// After the window's scale changed, the canvas has another size in
+    /// points: keep the scene point that was in its middle in its middle.
+    fn follow_scale(&mut self, scale: f32, rect: Rect) {
+        if let Some((last_scale, last_size)) = self.last_frame
+            && last_scale != scale
+        {
+            self.offset += (rect.size() - last_size) / 2.0;
+        }
+        self.last_frame = Some((scale, rect.size()));
     }
 
     fn handle_camera(&mut self, ui: &Ui, response: &egui::Response, rect: Rect) {

@@ -3,6 +3,7 @@
 //! Module group:
 //! - `theme`  colours and egui style
 //! - `intent` what the parts below ask the app to do
+//! - `scale`  the window's scale (Ctrl+=, Ctrl+-, Ctrl+0), kept between runs
 //! - `shell`  panels around the graph (navigation, inspector, log)
 //! - `canvas` the graph itself
 //!
@@ -12,6 +13,7 @@
 
 mod canvas;
 mod intent;
+mod scale;
 mod shell;
 mod theme;
 
@@ -79,6 +81,11 @@ pub fn run(
         options,
         Box::new(move |creation| {
             theme::apply(&creation.egui_ctx);
+            // `scale` takes Ctrl+= and Ctrl+- itself, in a browser's steps.
+            creation
+                .egui_ctx
+                .options_mut(|o| o.zoom_with_keyboard = false);
+            creation.egui_ctx.set_zoom_factor(scale::load());
             let ctx = creation.egui_ctx.clone();
             let _ = waker.set(Box::new(move || ctx.request_repaint()));
             Ok(Box::new(App::new(settings, scenes, requests)))
@@ -172,6 +179,15 @@ impl App {
                 self.options.libraries = libraries;
                 self.send(self.scene.view.clone());
             }
+            Intent::Scale(step) => {
+                let current = ctx.zoom_factor();
+                let scale = scale::next(current, step);
+                if scale != current {
+                    info!("window scale {:.0}%", scale * 100.0);
+                    ctx.set_zoom_factor(scale);
+                    scale::save(scale);
+                }
+            }
             Intent::Select(selection) => self.selection = selection,
             Intent::OpenSource(source) => match &self.open_source {
                 Some(open) => match open(&source) {
@@ -259,6 +275,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let scene = self.scene.clone();
         let mut intents = Vec::new();
+        if let Some(step) = scale::shortcut(&ctx) {
+            intents.push(Intent::Scale(step));
+        }
         if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
             intents.push(Intent::Back);
         }

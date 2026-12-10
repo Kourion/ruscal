@@ -58,6 +58,11 @@ sample in `examples/pantry`.
 Click a box for details. Drag to pan, scroll to zoom, double-click empty space
 to fit, and press `Alt+Left` to go back.
 
+`Ctrl+=` and `Ctrl+-` make everything in the window larger or smaller, as in a
+browser, and `Ctrl+0` goes back to 100%. The View menu shows the scale and has
+the same buttons. ruscal keeps the scale for the next run in
+`~/.config/ruscal/scale`.
+
 A call that the compiler could not resolve, for example in an inactive
 `#ifdef` block or in a file whose headers were not found, still shows up when
 its name matches a project function. It is drawn as a long grey dash and

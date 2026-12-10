@@ -23,4 +23,14 @@ pub enum Intent {
     /// Treat this module as a utility (tags instead of arrows), or stop.
     ToggleUtility(String),
     SetLibraries(LibraryTags),
+    /// Make everything in the window larger or smaller.
+    Scale(Scale),
+}
+
+/// One step of the window's scale, as Ctrl+=, Ctrl+- and Ctrl+0 take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scale {
+    Larger,
+    Smaller,
+    Reset,
 }

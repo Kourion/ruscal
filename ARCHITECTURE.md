@@ -59,6 +59,8 @@ sequence.
   renders the SVG with resvg and embeds the diagram.
 - `ui/`: `theme` converts the palette for egui, `shell` draws the panels and
   `canvas` draws the graph. Both return intents, which `mod.rs` applies.
+  `scale` turns Ctrl+= and Ctrl+- into the window's scale and keeps it
+  between runs.
 
 ## C++ analysis
 

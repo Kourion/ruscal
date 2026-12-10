@@ -6,8 +6,8 @@ use std::time::SystemTime;
 
 use eframe::egui::{self, RichText, ScrollArea, Ui};
 
-use super::intent::{Intent, Selection};
-use super::theme;
+use super::intent::{Intent, Scale, Selection};
+use super::{scale, theme};
 use crate::logging::{self, Level};
 use crate::scene::{
     Detail, EdgeStyle, ExportFormat, LibraryTags, NodeRole, Scene, TagKind, ViewOptions,
@@ -308,7 +308,7 @@ impl Shell {
                     legend(ui, scene);
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Click to inspect · double-click to open · drag to pan · wheel to zoom")
+                        RichText::new("Click to inspect · double-click to open · drag to pan · wheel to zoom · Ctrl+= / Ctrl+- to scale the window")
                             .small()
                             .color(theme::TEXT_FAINT),
                     );
@@ -478,8 +478,10 @@ fn details_list(ui: &mut Ui, details: &[Detail], can_open: bool, intents: &mut V
     }
 }
 
-/// Library tags and the utility modules.
+/// The window's scale, library tags and the utility modules.
 fn view_menu(ui: &mut Ui, options: &ViewOptions, intents: &mut Vec<Intent>) {
+    scale_row(ui, intents);
+    ui.separator();
     ui.label(
         RichText::new("Library tags")
             .small()
@@ -523,6 +525,40 @@ fn view_menu(ui: &mut Ui, options: &ViewOptions, intents: &mut Vec<Intent>) {
             ui.close();
         }
     }
+}
+
+/// − 125% + Reset. The menu stays open, so the buttons can be pressed again.
+fn scale_row(ui: &mut Ui, intents: &mut Vec<Intent>) {
+    ui.label(
+        RichText::new("Window scale")
+            .small()
+            .color(theme::TEXT_FAINT),
+    );
+    let current = ui.ctx().zoom_factor();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(scale::can_shrink(current), egui::Button::new(" − "))
+            .on_hover_text("Smaller (Ctrl+-)")
+            .clicked()
+        {
+            intents.push(Intent::Scale(Scale::Smaller));
+        }
+        ui.label(RichText::new(format!("{:.0}%", current * 100.0)).monospace());
+        if ui
+            .add_enabled(scale::can_grow(current), egui::Button::new(" + "))
+            .on_hover_text("Larger (Ctrl+=)")
+            .clicked()
+        {
+            intents.push(Intent::Scale(Scale::Larger));
+        }
+        if ui
+            .add_enabled(current != 1.0, egui::Button::new("Reset"))
+            .on_hover_text("100% (Ctrl+0)")
+            .clicked()
+        {
+            intents.push(Intent::Scale(Scale::Reset));
+        }
+    });
 }
 
 fn legend(ui: &mut Ui, scene: &Scene) {
