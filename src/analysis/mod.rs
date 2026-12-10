@@ -330,6 +330,31 @@ impl Session {
         if let Some(db) = &project.database {
             info!("using compilation database {}", db.display());
         }
+        if let Some(container) = &project.container {
+            info!(
+                "the compilation database was written in a dev container; reading {} as {}",
+                container.workspace.display(),
+                project.root.display()
+            );
+            let missing = match container.missing_includes.as_slice() {
+                [] => None,
+                [only] => Some(format!(
+                    "the include directory {} exists only in the container",
+                    only.display()
+                )),
+                [first, ..] => Some(format!(
+                    "{} include directories exist only in the container, such as {}",
+                    container.missing_includes.len(),
+                    first.display()
+                )),
+            };
+            if let Some(missing) = missing {
+                crate::warn!(
+                    "{missing}; headers there count as not found. \
+                     Run ruscal inside the container to read them"
+                );
+            }
+        }
         let changed_files: HashSet<String> = changed
             .into_iter()
             .flatten()

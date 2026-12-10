@@ -172,12 +172,17 @@ impl Shell {
                                 if ui.selectable_label(entry.current, text).clicked() {
                                     intents.push(Intent::Navigate(target.clone()));
                                 }
-                                ui.label(
-                                    RichText::new(format!("{} · {}", entry.public, entry.internal))
-                                        .small()
-                                        .color(theme::TEXT_FAINT),
-                                )
-                                .on_hover_text("public · internal functions");
+                                let mut counts = format!("{} · {}", entry.public, entry.internal);
+                                let mut hint = "public · internal functions".to_string();
+                                if !entry.folded.is_empty() {
+                                    counts.push_str(&format!(" · +{} folded", entry.folded.len()));
+                                    hint.push_str(&format!(
+                                        ", with the utility's submodules: {}",
+                                        entry.folded.join(", ")
+                                    ));
+                                }
+                                ui.label(RichText::new(counts).small().color(theme::TEXT_FAINT))
+                                    .on_hover_text(hint);
                             }
                         }
                     });
@@ -228,6 +233,15 @@ impl Shell {
                                 .color(theme::TEXT_FAINT),
                         );
                     });
+                }
+                if scene.sites_hidden > 0 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("{} more in utility modules", scene.sites_hidden))
+                            .small()
+                            .color(theme::TEXT_FAINT),
+                    )
+                    .on_hover_text("Open a utility module to list the indirect calls it makes");
                 }
             });
         intents

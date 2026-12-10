@@ -392,6 +392,7 @@ const STRAND_SPACING: f32 = 3.0;
 mod tests {
     use super::*;
     use crate::scene::{LibraryTags, TagKind};
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     fn sample(name: &str) -> Program {
@@ -478,6 +479,164 @@ mod tests {
                 .iter()
                 .any(|n| n.title == "log::write" && !n.in_corner())
         );
+    }
+
+    #[test]
+    fn a_utility_module_takes_in_the_modules_below_it() {
+        let program = sample("hearth");
+        let options = ViewOptions {
+            utilities: ["util".to_string()].into(),
+            libraries: LibraryTags::None,
+        };
+        let scene = compose(&program, &ViewRequest::Overview, &options);
+        assert!(
+            !scene.nodes.iter().any(|n| n.title == "util/math"),
+            "util/math is part of util"
+        );
+        let util = scene
+            .nodes
+            .iter()
+            .find(|n| n.key == "u:util")
+            .expect("util in the corner");
+        assert!(util.details.iter().any(|d| d.text == "util/math"));
+        assert!(
+            util.details.iter().any(|d| d.text == "util/math/stats.cpp"),
+            "util lists the files of util/math"
+        );
+        // Whoever called into util/math carries the util tag.
+        let math = program.module_by_path("util/math").expect("util/math");
+        let callers: BTreeSet<&str> = program
+            .calls
+            .iter()
+            .filter(|c| program.functions[c.callee].module == math)
+            .map(|c| {
+                program.modules[program.functions[c.caller].module]
+                    .path
+                    .as_str()
+            })
+            .filter(|path| !path.starts_with("util"))
+            .collect();
+        assert!(!callers.is_empty());
+        for caller in callers {
+            let node = scene
+                .nodes
+                .iter()
+                .find(|n| n.title == caller)
+                .expect("a box for the caller");
+            let tags: Vec<&str> = node.tags.iter().map(|t| t.label.as_str()).collect();
+            assert_eq!(tags, ["util"], "{caller}");
+        }
+        assert!(
+            scene
+                .edges
+                .iter()
+                .all(|e| { !scene.nodes[e.from].in_corner() && !scene.nodes[e.to].in_corner() })
+        );
+
+        // The sidebar counts util/math's functions under util.
+        let functions = |path: &str| {
+            let module = program.module_by_path(path).expect("module");
+            program
+                .functions
+                .iter()
+                .filter(|f| f.module == module)
+                .count()
+        };
+        assert!(!scene.nav.iter().any(|e| e.label == "math"));
+        let entry = scene
+            .nav
+            .iter()
+            .find(|e| e.label == "util")
+            .expect("util listed");
+        assert_eq!(entry.folded, ["util/math"]);
+        assert_eq!(
+            entry.public + entry.internal,
+            functions("util") + functions("util/math")
+        );
+
+        // Opening util/math opens util, with the functions of both.
+        let own = compose(
+            &program,
+            &ViewRequest::Module {
+                path: "util/math".into(),
+                focus: None,
+            },
+            &options,
+        );
+        assert_eq!(
+            own.view,
+            ViewRequest::Module {
+                path: "util".into(),
+                focus: None
+            }
+        );
+        for name in ["trim", "mean"] {
+            assert!(
+                own.nodes
+                    .iter()
+                    .any(|n| n.title.ends_with(name) && !n.in_corner()),
+                "{name}"
+            );
+        }
+        // A call from util into util/math stays inside the module.
+        assert!(
+            own.nodes
+                .iter()
+                .all(|n| n.role != NodeRole::External || !n.subtitle.contains("util")),
+        );
+
+        // Without the option, util/math is a module of its own again.
+        let plain = compose(&program, &ViewRequest::Overview, &ViewOptions::default());
+        assert!(plain.nodes.iter().any(|n| n.title == "util/math"));
+    }
+
+    #[test]
+    fn a_utility_modules_indirect_calls_leave_the_sidebar() {
+        let program = sample("hearth");
+        let options = ViewOptions {
+            utilities: ["util".to_string()].into(),
+            libraries: LibraryTags::None,
+        };
+        let all = program.indirect_sites.len();
+        let in_util: Vec<_> = program
+            .indirect_sites
+            .iter()
+            .filter(|s| {
+                let path = &program.modules[program.functions[s.caller].module].path;
+                path == "util" || path.starts_with("util/")
+            })
+            .collect();
+        assert!(!in_util.is_empty());
+        let listed = |request: &ViewRequest| {
+            let scene = compose(&program, request, &options);
+            (scene.sites, scene.sites_hidden)
+        };
+
+        let (sites, hidden) = listed(&ViewRequest::Overview);
+        assert_eq!((sites.len(), hidden), (all - in_util.len(), in_util.len()));
+        assert!(sites.iter().all(|s| !s.location.starts_with("util/")));
+        let (sites, hidden) = listed(&ViewRequest::Pointers { focus: None });
+        assert_eq!((sites.len(), hidden), (all - in_util.len(), in_util.len()));
+
+        // Opening util, or util/math, which is part of it, lists them all.
+        for path in ["util", "util/math"] {
+            let (sites, hidden) = listed(&ViewRequest::Module {
+                path: path.into(),
+                focus: None,
+            });
+            assert_eq!((sites.len(), hidden), (all, 0), "{path}");
+        }
+
+        // The call in focus stays listed.
+        let key = program.slots[in_util[0].slot].key.clone();
+        let (sites, hidden) = listed(&ViewRequest::Pointers {
+            focus: Some(key.clone()),
+        });
+        assert_eq!(hidden, in_util.len() - 1);
+        assert!(sites.iter().any(|s| s.current));
+
+        let plain = compose(&program, &ViewRequest::Overview, &ViewOptions::default());
+        assert_eq!((plain.sites.len(), plain.sites_hidden), (all, 0));
     }
 
     /// What a scene shows, without positions or source locations: boxes by

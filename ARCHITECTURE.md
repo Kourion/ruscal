@@ -87,10 +87,15 @@ in the other directories at the root, preferring names that start with
 `build`. A relative `directory` in the database is relative to the database
 file. If the database lists no file under the root, for example because it
 was generated on Windows or in a container, ruscal logs that and scans the
-directory instead. The scan matches extensions without regard to case,
-follows symlinked directories once each, and skips build directories: those
-named `build`, `out`, `target` or `cmake-build-*`, and any that hold
-`CMakeCache.txt`, `build.ninja` or `compile_commands.json`. It also skips the
+directory instead. A dev container is the exception: it mounts the project at
+`/workspaces/<folder>`, so when the first entry lies there, ruscal reads that
+folder as the root in every path of the database: `directory`, `file` and
+the include flags. The log then warns about include directories that exist
+only in the container, because their headers will be missing. The scan
+matches extensions without regard to case, follows symlinked directories
+once each, and skips build directories: those named `build`, `out`, `target`
+or `cmake-build-*`, and any that hold `CMakeCache.txt`, `build.ninja` or
+`compile_commands.json`. It also skips the
 directories package managers fill with other projects' code: `vcpkg/`,
 `vcpkg_installed/`, `_deps/` and `node_modules/`. What lies below them is a
 library's, even inside the root. It parses each file with `-I` for the root,
@@ -326,9 +331,15 @@ its header was found.
 
 The graph thread treats utility modules and libraries alike. It removes their
 arrows, adds a tag to each caller, and lists them in panels to the right of
-the graph. In the overview, a module that includes a library but calls
-nothing in it gets an include-only tag, drawn fainter with an "i" in its top
-right corner, and the panel lists every linked library, used or not. Each
+the graph. A utility module takes in every module below its directory, the
+outermost utility winning: `views` maps each module to the one it is shown
+as, and every view, the sidebar tree and every link go through that map, so
+a request for `util/math` opens `util`. The root never takes in other
+modules. The sidebar's list of indirect calls leaves out those a utility
+module makes, unless the view is that module or in focus on the call. In
+the overview, a module that includes a library but calls nothing in it gets
+an include-only tag, drawn fainter with an "i" in its top right corner, and
+the panel lists every linked library, used or not. Each
 library box counts the modules that call it and those that only include it.
 A module view lists in its panel the libraries that the module's files
 include. A change to a CMake file analyses again, and when the library names
