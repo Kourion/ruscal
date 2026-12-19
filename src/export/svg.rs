@@ -9,7 +9,7 @@
 
 use std::fmt::Write;
 
-use super::{HEADER, canvas_size, elide, xml_escape};
+use super::page::{HEADER, canvas_size, elide, xml_escape};
 use crate::palette;
 use crate::scene::{Edge, Node, Panel, Scene, Tag};
 

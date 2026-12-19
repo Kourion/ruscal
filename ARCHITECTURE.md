@@ -56,7 +56,8 @@ sequence.
   edges. `labels` places the call counts. `mod.rs` runs the loop and places the
   tags and the corner panels.
 - `export/`: `drawio` writes draw.io XML, `svg` draws the scene, and `png`
-  renders the SVG with resvg and embeds the diagram.
+  renders the SVG with resvg and embeds the diagram. `page` holds what
+  `drawio` and `svg` share.
 - `ui/`: `theme` converts the palette for egui, `shell` draws the panels and
   `canvas` draws the graph. Both return intents, which `mod.rs` applies.
 

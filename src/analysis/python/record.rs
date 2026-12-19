@@ -133,6 +133,13 @@ impl<'t> Analysis<'t> {
             .collect();
         self.facts
     }
+
+    pub(super) fn owner_key(&self) -> String {
+        self.owners
+            .last()
+            .map(|o| o.key.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// A function fact with the defaults of a Python definition.

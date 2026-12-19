@@ -30,10 +30,14 @@
 //! - `annotations` the classes type annotations name
 //! - `walk`        statements, three times: twice to let types settle across
 //!   files, then to record; `names` resolves names and slots, `eval`
-//!   expressions and `calls` calls
+//!   expressions and annotations, and `calls` calls
 //! - `record`      calls and flows as facts, and the facts of the project
 //!
-//! `builtins` lists what Python itself provides.
+//! `builtins` lists what Python itself provides, `values` what an expression
+//! may be, and `syntax` helps with tree-sitter nodes and Python names. The
+//! steps use these and the steps before them. Only `walk`, `eval` and
+//! `calls` call each other: statements and expressions hold each other, and
+//! a call evaluates its arguments.
 //!
 //! Keys follow `facts`: functions `py:<module>.<qualified name>`, lambdas
 //! `<enclosing key>@λ<line offset>:<column>`, module code
@@ -51,6 +55,8 @@ mod layout;
 mod names;
 mod outline;
 mod record;
+mod syntax;
+mod values;
 mod visibility;
 mod walk;
 
@@ -65,9 +71,8 @@ use super::facts::{
     LibraryIncludeFact, Loc, SlotFact, SlotKindFact, TuFacts, Val,
 };
 use super::pyproject::Declared;
-
-/// At most this many types are kept per expression or slot.
-const MAX_TYPES: usize = 16;
+use syntax::{collapse, field, fields, is_dunder, last_segment, named};
+use values::{Eval, Ty, add_tys};
 
 /// The parsed sources of a Python project.
 pub struct Workspace {
@@ -295,73 +300,6 @@ struct Class<'t> {
     public: bool,
 }
 
-/// What an expression's value may be.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Ty {
-    Module(FileId),
-    Package(String),
-    Class(ClassId),
-    Instance(ClassId),
-    Function(FnId),
-    /// An instance method read from its class: the call passes the object.
-    Unbound(FnId),
-    /// A method bound to an object; `true` when the object may be of a
-    /// subclass.
-    Method(FnId, bool),
-    /// `super()` in this class; `true` for an instance.
-    Super(ClassId, bool),
-    /// A library module, function or class: library, dotted path.
-    Lib(String, String),
-    /// An object from a library: library, what it came from.
-    LibValue(String, String),
-    /// A built-in function or type.
-    Builtin(String),
-    /// Something callable (`Callable[…]` annotations).
-    Callable,
-}
-
-#[derive(Debug, Clone, Default)]
-struct Eval {
-    tys: Vec<Ty>,
-    vals: Vec<Val>,
-}
-
-impl Eval {
-    fn add(&mut self, other: Eval) {
-        add_tys(&mut self.tys, other.tys);
-        for v in other.vals {
-            if !self.vals.contains(&v) {
-                self.vals.push(v);
-            }
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.tys.is_empty() && self.vals.is_empty()
-    }
-
-    fn slots(&self) -> Vec<String> {
-        self.vals
-            .iter()
-            .filter_map(|v| match v {
-                Val::Slot(s) => Some(s.clone()),
-                Val::Func(_) => None,
-            })
-            .collect()
-    }
-}
-
-fn add_tys(into: &mut Vec<Ty>, tys: Vec<Ty>) {
-    for ty in tys {
-        if into.len() >= MAX_TYPES {
-            return;
-        }
-        if !into.contains(&ty) {
-            into.push(ty);
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 enum Frame {
     Module(FileId),
@@ -423,67 +361,4 @@ struct Analysis<'t> {
     lambdas: HashSet<String>,
     used_inits: BTreeSet<FileId>,
     includes: HashSet<(FileId, String)>,
-}
-
-// ----- tree helpers ------------------------------------------------------------
-
-fn named<'t>(node: Node<'t>) -> Vec<Node<'t>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|c| c.kind() != "comment")
-        .collect()
-}
-
-fn fields<'t>(node: Node<'t>, name: &str) -> Vec<Node<'t>> {
-    let mut cursor = node.walk();
-    node.children_by_field_name(name, &mut cursor).collect()
-}
-
-fn field<'t>(node: Node<'t>, name: &str) -> Option<Node<'t>> {
-    node.child_by_field_name(name)
-}
-
-fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn last_segment(path: &str) -> &str {
-    path.rsplit('.').next().unwrap_or(path)
-}
-
-fn is_dunder(name: &str) -> bool {
-    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
-}
-
-fn is_private(name: &str) -> bool {
-    name.starts_with('_') && !is_dunder(name)
-}
-
-/// `a.b` → `a`; `a` → `` (`None` for the root).
-fn parent_dir(dir: &str) -> Option<&str> {
-    if dir.is_empty() {
-        None
-    } else {
-        Some(dir.rsplit_once('/').map_or("", |(parent, _)| parent))
-    }
-}
-
-/// `dir/name`, or `name` in the root.
-fn join(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
-fn split_file(relative: &str) -> (&str, &str) {
-    relative.rsplit_once('/').unwrap_or(("", relative))
-}
-
-impl Func<'_> {
-    /// The name the function is defined with.
-    fn name_only(&self) -> String {
-        last_segment(&self.qualified).to_string()
-    }
 }

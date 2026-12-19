@@ -287,4 +287,39 @@ impl<'t> Analysis<'t> {
         });
         key
     }
+
+    pub(super) fn find_method(&self, c: ClassId, name: &str) -> Option<FnId> {
+        self.classes[c]
+            .mro
+            .iter()
+            .find_map(|&k| self.classes[k].methods.get(name).copied())
+    }
+
+    /// The class whose attribute `name` objects of class `c` use.
+    pub(super) fn attr_owner(&self, c: ClassId, name: &str) -> Option<ClassId> {
+        self.classes[c].mro.iter().copied().find(|&k| {
+            self.classes[k].attrs.contains_key(name)
+                || self.extra_attrs.contains(&(k, name.to_string()))
+        })
+    }
+
+    pub(super) fn field_key(&self, c: ClassId, name: &str) -> String {
+        format!("F|py:{}.{name}", self.classes[c].qualified)
+    }
+
+    pub(super) fn global_key(&self, file: FileId, name: &str) -> String {
+        format!("V|py:{}.{name}", self.files[file].dotted)
+    }
+
+    pub(super) fn bind(&mut self, file: FileId, scope: Scope, name: String, binding: Binding) {
+        match scope {
+            Scope::Module => {
+                self.files[file].bindings.insert(name, binding);
+            }
+            Scope::Class(_) => {}
+            Scope::Function(f) => {
+                self.funcs[f].locals.entry(name).or_default().binding = Some(binding);
+            }
+        }
+    }
 }

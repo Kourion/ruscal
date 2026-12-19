@@ -35,13 +35,6 @@ impl<'t> Analysis<'t> {
         }
     }
 
-    pub(super) fn owner_key(&self) -> String {
-        self.owners
-            .last()
-            .map(|o| o.key.clone())
-            .unwrap_or_default()
-    }
-
     /// The function the code being walked belongs to (not a lambda).
     pub(super) fn current_function(&self) -> Option<FnId> {
         self.frames.iter().rev().find_map(|f| match f {
@@ -277,5 +270,41 @@ impl<'t> Analysis<'t> {
             self.walk(body);
             self.frames.pop();
         }
+    }
+
+    pub(super) fn enter(
+        &mut self,
+        file: FileId,
+        enclosing: Option<FnId>,
+        class: Option<ClassId>,
+    ) -> (FileId, Vec<Frame>, Vec<Owner>) {
+        let mut frames = vec![Frame::Module(file)];
+        let mut chain = Vec::new();
+        let mut e = enclosing;
+        while let Some(f) = e {
+            chain.push(f);
+            e = self.funcs[f].enclosing;
+        }
+        frames.extend(chain.into_iter().rev().map(Frame::Function));
+        frames.extend(class.map(Frame::Class));
+        let owner = match enclosing {
+            Some(f) => Owner {
+                key: self.funcs[f].key.clone(),
+                line: self.funcs[f].loc.line,
+            },
+            None => Owner {
+                key: self.files[file].init_key.clone(),
+                line: 1,
+            },
+        };
+        (
+            std::mem::replace(&mut self.file, file),
+            std::mem::replace(&mut self.frames, frames),
+            std::mem::replace(&mut self.owners, vec![owner]),
+        )
+    }
+
+    pub(super) fn leave(&mut self, saved: (FileId, Vec<Frame>, Vec<Owner>)) {
+        (self.file, self.frames, self.owners) = saved;
     }
 }

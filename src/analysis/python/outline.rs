@@ -258,18 +258,6 @@ impl<'t> Analysis<'t> {
         }
     }
 
-    pub(super) fn bind(&mut self, file: FileId, scope: Scope, name: String, binding: Binding) {
-        match scope {
-            Scope::Module => {
-                self.files[file].bindings.insert(name, binding);
-            }
-            Scope::Class(_) => {}
-            Scope::Function(f) => {
-                self.funcs[f].locals.entry(name).or_default().binding = Some(binding);
-            }
-        }
-    }
-
     pub(super) fn unique_key(&mut self, qualified: &str, line: u32) -> String {
         let mut key = format!("py:{qualified}");
         if self.keys.contains(&key) {
