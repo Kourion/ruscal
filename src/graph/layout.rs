@@ -13,8 +13,12 @@
 //! 2. **Order**: edges spanning several layers get dummy vertices; barycentre
 //!    and median sweeps, from the preferred and from a depth-first order,
 //!    each followed by swaps of neighbours, minimise crossings between
-//!    layers; the best order found wins. It fixes how many crossings the
-//!    drawing has; nothing after it may add any.
+//!    layers; the best order found wins. Single vertices then move to the
+//!    place in their layer with the fewest crossings, and the drawing of an
+//!    order reached that way replaces the first one only when it has fewer
+//!    crossings, no longer edges, no more bends and hardly more size. The
+//!    order fixes how many crossings the drawing has; nothing after it may
+//!    add any.
 //! 3. **Placement** (Brandes–Köpf): four passes line every vertex up with the
 //!    median of its neighbours above or below, from the left or the right;
 //!    each vertex takes the median of the four results. Long edges become
@@ -90,6 +94,9 @@ const PITCH: f32 = 12.0;
 const LINE_CLEARANCE: f32 = 16.0;
 const SWEEPS: usize = 24;
 const SWAP_ROUNDS: usize = 8;
+const SIFT_ROUNDS: usize = 8;
+/// Layers up to this long move dummies too, longer ones only boxes.
+const SIFT_EVERY_VERTEX: usize = 200;
 
 pub fn layout(input: &Input) -> Output {
     if input.blocks.is_empty() {
@@ -113,9 +120,25 @@ pub fn layout(input: &Input) -> Output {
     let ranks = assign_ranks(input);
     let mut graph = LayeredGraph::build(input, &sizes, &ranks);
     graph.order_layers();
-    graph.place();
-    let mut output = graph.route(input.blocks.len());
-    output.crossings = graph.crossings(&graph.positions());
+    let mut output = graph.draw(input.blocks.len());
+    // Moving single vertices can remove crossings the sweeps left, but a new
+    // order also moves the boxes. The order after all moves, or else the one
+    // after the first move alone, replaces the sweeps' order only when its
+    // drawing is better by [`Measure::improves_on`]; otherwise the layout
+    // stays exactly as the sweeps made it.
+    if let Some(first_move) = graph.sift() {
+        let base = Measure::of(&output);
+        let mut candidates = vec![graph.layers.clone(), first_move];
+        candidates.dedup();
+        for layers in candidates {
+            graph.layers = layers;
+            let drawn = graph.draw(input.blocks.len());
+            if Measure::of(&drawn).improves_on(&base) {
+                output = drawn;
+                break;
+            }
+        }
+    }
     if input.flow == Flow::Right {
         for c in &mut output.centers {
             c.swap(0, 1);
@@ -246,6 +269,46 @@ fn assign_ranks(input: &Input) -> Vec<usize> {
             Band::Last => last,
         })
         .collect()
+}
+
+/// What the choice between two drawings of one graph looks at.
+#[derive(Clone, Copy)]
+struct Measure {
+    crossings: usize,
+    length: f32,
+    bends: usize,
+    size: [f32; 2],
+}
+
+impl Measure {
+    fn of(output: &Output) -> Self {
+        let length = output
+            .routes
+            .iter()
+            .flat_map(|r| r.windows(2))
+            .map(|w| (w[0][0] - w[1][0]).abs() + (w[0][1] - w[1][1]).abs())
+            .sum();
+        Measure {
+            crossings: count_crossings(&output.routes),
+            length,
+            bends: output
+                .routes
+                .iter()
+                .map(|r| r.len().saturating_sub(2))
+                .sum(),
+            size: output.size,
+        }
+    }
+
+    /// Fewer crossings, no longer edges, no more bends, and neither side of
+    /// the drawing more than two line spacings larger (room for a track
+    /// more in a gap, not for a box more in a layer).
+    fn improves_on(&self, base: &Measure) -> bool {
+        self.crossings < base.crossings
+            && self.length <= base.length + 0.5
+            && self.bends <= base.bends
+            && (0..2).all(|axis| self.size[axis] <= base.size[axis] + 2.0 * PITCH)
+    }
 }
 
 // ----- layered graph -----------------------------------------------------------------
@@ -487,6 +550,102 @@ impl LayeredGraph {
             }
         }
         self.layers = best;
+    }
+
+    /// Moves single vertices within their layer while that removes crossings:
+    /// each vertex in turn goes to the place in its layer with the fewest
+    /// crossings with its neighbours above and below, and stays where it is
+    /// unless another place has strictly fewer. Neighbour swaps only see the
+    /// next vertex; a vertex whose better place lies two or more vertices
+    /// away, past vertices it does not cross, would otherwise stay put.
+    /// Leaves the order after the last move in `layers` and returns the
+    /// order after the first move alone; `None` when nothing moved.
+    fn sift(&mut self) -> Option<Vec<Vec<usize>>> {
+        let (up, down) = self.neighbours();
+        let mut position = self.positions();
+        let mut first_move = None;
+        for _ in 0..SIFT_ROUNDS {
+            let mut improved = false;
+            for i in 0..self.layers.len() {
+                // Neighbour positions, sorted, against the current order of
+                // the layers above and below (fixed while this one changes).
+                let sorted = |peers: &[usize], position: &[usize]| -> Vec<usize> {
+                    let mut places: Vec<usize> = peers.iter().map(|&p| position[p]).collect();
+                    places.sort_unstable();
+                    places
+                };
+                let layer = &self.layers[i];
+                let above: Vec<Vec<usize>> =
+                    layer.iter().map(|&v| sorted(&up[v], &position)).collect();
+                let below: Vec<Vec<usize>> =
+                    layer.iter().map(|&v| sorted(&down[v], &position)).collect();
+                // Crossings between a and b when a stands left of b.
+                let pair = |a: usize, b: usize| {
+                    inversions(&above[a], &above[b]) + inversions(&below[a], &below[b])
+                };
+                let mut order: Vec<usize> = (0..layer.len()).collect();
+                for k in 0..order.len() {
+                    // In a long layer only boxes move: it can hold thousands
+                    // of long-edge dummies, and trying every place for each
+                    // of them takes longer than the rest of the layout.
+                    if order.len() > SIFT_EVERY_VERTEX && self.is_dummy[self.layers[i][k]] {
+                        continue;
+                    }
+                    let index = order
+                        .iter()
+                        .position(|&other| other == k)
+                        .expect("every vertex has a slot");
+                    // Change in crossings with k in each slot instead of its
+                    // own; the lowest wins, and of equal ones the nearest.
+                    // (change, distance, slot)
+                    let mut best = (0i64, 0usize, index);
+                    let mut consider = |change: i64, slot: usize| {
+                        let distance = slot.abs_diff(index);
+                        if (change, distance) < (best.0, best.1) {
+                            best = (change, distance, slot);
+                        }
+                    };
+                    let mut change = 0i64;
+                    for (slot, &other) in order.iter().enumerate().take(index).rev() {
+                        change += pair(k, other) as i64 - pair(other, k) as i64;
+                        consider(change, slot);
+                    }
+                    change = 0;
+                    for (slot, &other) in order.iter().enumerate().skip(index + 1) {
+                        change += pair(other, k) as i64 - pair(k, other) as i64;
+                        consider(change, slot);
+                    }
+                    let target = best.2;
+                    if target != index {
+                        let moved = order.remove(index);
+                        order.insert(target, moved);
+                        improved = true;
+                        if first_move.is_none() {
+                            let mut layers = self.layers.clone();
+                            layers[i] = order.iter().map(|&k| self.layers[i][k]).collect();
+                            first_move = Some(layers);
+                        }
+                    }
+                }
+                let layer: Vec<usize> = order.iter().map(|&k| self.layers[i][k]).collect();
+                for (k, &v) in layer.iter().enumerate() {
+                    position[v] = k;
+                }
+                self.layers[i] = layer;
+            }
+            if !improved {
+                break;
+            }
+        }
+        first_move
+    }
+
+    /// Lays the vertices out in the current order and routes the edges.
+    fn draw(&mut self, blocks: usize) -> Output {
+        self.place();
+        let mut output = self.route(blocks);
+        output.crossings = self.crossings(&self.positions());
+        output
     }
 
     /// Layers sorted by depth-first discovery from the top layer, which keeps
@@ -1171,6 +1330,19 @@ fn sort_key(peers: &[usize], position: &[usize], current: usize, median: bool) -
     }
 }
 
+/// Pairs (a, b) with a from `left`, b from `right` and a > b; both sorted.
+fn inversions(left: &[usize], right: &[usize]) -> usize {
+    let mut count = 0;
+    let mut smaller = 0;
+    for &a in left {
+        while smaller < right.len() && right[smaller] < a {
+            smaller += 1;
+        }
+        count += smaller;
+    }
+    count
+}
+
 /// Orders the runs of every gap top to bottom and gives them tracks.
 ///
 /// For two runs whose spans overlap, putting one above the other crosses the
@@ -1536,6 +1708,151 @@ mod tests {
                 flow,
             });
         }
+    }
+
+    /// Issue 15: of two callers in the first layer, the upper one called
+    /// into the lower half of the next layers and the lower one into the
+    /// upper half, so their edges crossed. The sweeps and neighbour swaps
+    /// kept that order; moving the upper caller down removes both crossings.
+    #[test]
+    fn a_box_moves_down_when_that_removes_crossings() {
+        use Band::{First, Last, Middle};
+        let bands = [First, First, Middle, Middle, Middle, Middle, Last, Last];
+        let input = Input {
+            blocks: bands
+                .iter()
+                .enumerate()
+                .map(|(i, &band)| Block {
+                    size: [150.0, 50.0],
+                    band,
+                    order: i as u32,
+                })
+                .collect(),
+            edges: vec![
+                (0, 5),
+                (1, 4),
+                (1, 3),
+                (1, 5),
+                (5, 6),
+                (4, 6),
+                (5, 7),
+                (3, 4),
+                (2, 3),
+                (5, 2),
+            ],
+            flow: Flow::Right,
+        };
+        let before = without_moves(&input);
+        assert_eq!(count_crossings(&before.routes), 2, "the sweeps leave 2");
+        let out = check(&input);
+        assert_eq!(count_crossings(&out.routes), 0);
+        assert_eq!(out.crossings, 0);
+        assert!(
+            out.centers[1][1] < out.centers[0][1],
+            "the first caller moved below the second"
+        );
+    }
+
+    /// The layout with the order the sweeps chose, before single vertices
+    /// move: what `layout` drew before it tried those moves.
+    fn without_moves(input: &Input) -> Output {
+        let sizes: Vec<[f32; 2]> = input
+            .blocks
+            .iter()
+            .map(|b| {
+                if input.flow == Flow::Right {
+                    [b.size[1], b.size[0]]
+                } else {
+                    b.size
+                }
+            })
+            .collect();
+        let ranks = assign_ranks(input);
+        let mut graph = LayeredGraph::build(input, &sizes, &ranks);
+        graph.order_layers();
+        let mut out = graph.draw(input.blocks.len());
+        if input.flow == Flow::Right {
+            for c in &mut out.centers {
+                c.swap(0, 1);
+            }
+            for route in &mut out.routes {
+                for p in route.iter_mut() {
+                    p.swap(0, 1);
+                }
+            }
+            out.size.swap(0, 1);
+        }
+        out
+    }
+
+    /// Moving single vertices never makes a drawing worse: a layout either
+    /// stays exactly as the sweeps made it, or has fewer crossings, no
+    /// longer edges, no more bends and at most two line spacings more on
+    /// either side. Random graphs with first and last bands, as the module
+    /// and pointer views have, and without.
+    #[test]
+    fn moves_only_ever_improve_the_drawing() {
+        let mut seed = 0x7f4a_7c15_9e37_79b9u64;
+        let mut next = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % limit as u64) as usize
+        };
+        let measure = |out: &Output| Measure::of(out);
+        let mut improved = 0;
+        for round in 0..400 {
+            let n = 4 + next(22);
+            let mut b = blocks(n);
+            if round % 2 == 0 {
+                for block in &mut b {
+                    block.band = match next(6) {
+                        0 => Band::First,
+                        1 => Band::Last,
+                        _ => Band::Middle,
+                    };
+                }
+            }
+            let mut edges = Vec::new();
+            for _ in 0..n + next(2 * n) {
+                let (a, b) = (next(n), next(n));
+                if a != b && !edges.contains(&(a, b)) {
+                    edges.push((a, b));
+                }
+            }
+            let flow = if next(2) == 0 {
+                Flow::Down
+            } else {
+                Flow::Right
+            };
+            let input = Input {
+                blocks: b,
+                edges,
+                flow,
+            };
+            // `check` would fail on some of these graphs before and after:
+            // edges between two pinned blocks of one band are not counted
+            // in the layer order, so routing them adds to its crossings.
+            let (before, after) = (without_moves(&input), layout(&input));
+            if before.centers == after.centers && before.routes == after.routes {
+                continue;
+            }
+            let (was, is) = (measure(&before), measure(&after));
+            assert!(
+                is.improves_on(&was),
+                "round {round}: {} crossings, length {}, {} bends, size {:?} became {}, {}, {}, {:?}",
+                was.crossings,
+                was.length,
+                was.bends,
+                was.size,
+                is.crossings,
+                is.length,
+                is.bends,
+                is.size
+            );
+            improved += 1;
+        }
+        assert!(improved > 0, "some graphs lose crossings");
     }
 
     #[test]

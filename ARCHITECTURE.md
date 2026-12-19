@@ -357,14 +357,20 @@ needs.
 1. Layers. Each box goes into a layer by its longest call path. Long edges get
    invisible waypoints.
 2. Order. Barycentre and median sweeps from two starting orders, followed by
-   neighbour swaps, keep the order with the fewest crossings.
+   neighbour swaps, keep the order with the fewest crossings. Then single
+   boxes move to the place in their layer that crosses least, which can be
+   several boxes away. The order after all moves, or else the one after the
+   first move alone, replaces the first drawing only if its own drawing has
+   fewer crossings, no longer edges, no more bends, and neither side more
+   than 24 pixels larger. Otherwise the layout stays as the sweeps made it.
 3. Placement. The Brandes-Köpf method lines each box up with the median of its
    neighbours, so call chains are straight.
 4. Routing. Edges bend only at right angles. Edge ends on a box follow the
    order of their far ends. Horizontal pieces between two layers run on tracks
    12 pixels apart, ordered so that no pair crosses when it can avoid it.
 
-A test over 3,000 random graphs checks that routing adds no crossing.
+A test over 3,000 random graphs checks that routing adds no crossing, and
+another that the moves of single boxes only ever improve a drawing.
 
 ## draw.io export
 
