@@ -70,6 +70,12 @@ pub struct Args {
     #[arg(long)]
     pub report: bool,
 
+    /// Write the whole analysis result (every module, function, call, slot,
+    /// flow, library and diagnostic) as sorted text to FILE and exit, to
+    /// compare two analyses. Timings are left out.
+    #[arg(long, value_name = "FILE", hide = true)]
+    pub dump_model: Option<PathBuf>,
+
     /// Poll for file changes instead of using inotify. Chosen automatically
     /// for Windows drives under /mnt on WSL, where inotify misses changes.
     #[arg(long)]
