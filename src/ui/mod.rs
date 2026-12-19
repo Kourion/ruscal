@@ -5,6 +5,7 @@
 //! - `intent` what the parts below ask the app to do
 //! - `shell`  panels around the graph (navigation, inspector, log)
 //! - `canvas` the graph itself
+//! - `renderer` which OpenGL renderer to ask Mesa for
 //!
 //! The app holds the UI state (current scene, selection, history, view
 //! options), receives scenes from the graph thread, sends requests back, and
@@ -12,6 +13,7 @@
 
 mod canvas;
 mod intent;
+pub mod renderer;
 mod shell;
 mod theme;
 

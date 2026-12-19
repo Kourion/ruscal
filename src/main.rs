@@ -3,6 +3,7 @@
 //! Every top-level module is entered once, in this order:
 //! cli → logging → one-shot mode: analysis → report / graph → export
 //!               → window mode:   watcher → analysis → graph → launcher → ui
+//! (except that the window's renderer is chosen first, before any thread starts)
 //! (the window's Export menu reaches `export` through a closure built here).
 //!
 //! Threads and the channels between them:
@@ -63,6 +64,9 @@ fn main() {
         }
         return;
     }
+
+    // Changes the environment, so before the first thread.
+    ui::renderer::choose();
 
     let (changes_tx, changes_rx) = unbounded();
     let (analysis_tx, analysis_rx) = unbounded();
