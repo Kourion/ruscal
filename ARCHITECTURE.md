@@ -366,6 +366,35 @@ needs.
 
 A test over 3,000 random graphs checks that routing adds no crossing.
 
+## Circular dependencies
+
+`graph/cycles` finds loops of dependencies for every scene, between modules
+and between files. Besides calls, the analysis records where project files
+name other project files (`model::Dependency`):
+
+- C++: each `#include` of a project header, and each forward declaration of
+  a class, struct or union that another file defines. `extract` records the
+  USR of the declaration and of every definition; `link` finds the file that
+  defines it.
+- Python: each import of a project module, with where it runs: at module
+  level, inside a function or lambda (deferred), or in the body of
+  `if TYPE_CHECKING:` (never at run time).
+- Rust: calls only.
+
+A file depends on another when it has any of these, or calls a function the
+other defines; a module when one of its files does, with the modules below a
+utility module counted as part of it. Each strongly connected group of more
+than one member is a loop. A link is plain when it holds an include, an
+import at module level, or a direct call in a file that does not import the
+callee's module only inside a function or for type checkers. The plain links
+alone give the plain loops; a loop with no member on one is hidden, one with
+some members on one is partly hidden. Calls made at run time (virtual,
+through pointers and callables, generic) and calls found by name are links
+only in the half of the list computed with them, so the window can leave
+them out. A header and the source file of the same name in one module are
+not linked, since a pimpl header names a type its source defines and an
+inline template calls into its source.
+
 ## draw.io export
 
 The SVG keeps the diagram in the `content` attribute of its root element. The

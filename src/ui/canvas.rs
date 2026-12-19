@@ -13,6 +13,7 @@ use eframe::egui::{
     text::{LayoutJob, TextWrapping},
 };
 
+use super::cycles::Highlight;
 use super::intent::{Intent, Selection};
 use super::theme;
 use crate::scene::{Edge, Node, Scene, ViewRequest};
@@ -56,6 +57,7 @@ impl Canvas {
         ui: &mut Ui,
         scene: &Scene,
         selection: Option<&Selection>,
+        highlight: Option<&Highlight>,
     ) -> Vec<Intent> {
         let mut intents = Vec::new();
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
@@ -106,12 +108,19 @@ impl Canvas {
             _ => None,
         };
 
+        // A loop chosen in the cycles window dims what is not part of it,
+        // unless a node is in the spotlight.
+        let in_loop = highlight.filter(|_| spotlight.is_none());
         for (i, edge) in scene.edges.iter().enumerate() {
             let lit = spotlight.is_some_and(|n| edge.from == n || edge.to == n)
                 || hit == Some(Hit::Edge(i))
                 || selected == Some(Hit::Edge(i));
-            let dimmed = spotlight.is_some() && !lit;
+            let dimmed =
+                (spotlight.is_some() && !lit) || in_loop.is_some_and(|h| !h.edges.contains_key(&i));
             self.draw_edge(&painter, rect, edge, lit, dimmed);
+            if let Some(&hidden) = highlight.and_then(|h| h.edges.get(&i)) {
+                self.draw_loop_edge(&painter, rect, edge, hidden);
+            }
         }
         for (i, node) in scene.nodes.iter().enumerate() {
             let dimmed = spotlight.is_some_and(|n| {
@@ -120,7 +129,16 @@ impl Canvas {
                         .edges
                         .iter()
                         .any(|e| (e.from == n && e.to == i) || (e.to == n && e.from == i))
-            });
+            }) || in_loop.is_some_and(|h| !h.nodes.contains(&i));
+            if highlight.is_some_and(|h| h.nodes.contains(&i)) {
+                let r = self.node_rect(rect, node);
+                painter.rect_stroke(
+                    r.expand(5.0),
+                    CornerRadius::same((8.0 * self.zoom).clamp(2.0, 255.0) as u8),
+                    Stroke::new(2.5, theme::CYCLE),
+                    StrokeKind::Outside,
+                );
+            }
             self.draw_node(
                 &painter,
                 rect,
@@ -330,6 +348,18 @@ impl Canvas {
                 StrokeKind::Inside,
             );
             painter.galley(pill.center() - galley.size() / 2.0, galley, theme::TEXT);
+        }
+    }
+
+    /// Traces an arrow of the loop chosen in the cycles window, dashed when
+    /// only tricks make it.
+    fn draw_loop_edge(&self, painter: &egui::Painter, rect: Rect, edge: &Edge, hidden: bool) {
+        let path = self.edge_path(rect, edge);
+        let stroke = Stroke::new(2.5, theme::CYCLE.gamma_multiply(0.85));
+        if hidden {
+            painter.extend(Shape::dashed_line(&path, stroke, 7.0, 5.0));
+        } else {
+            painter.add(Shape::line(path, stroke));
         }
     }
 

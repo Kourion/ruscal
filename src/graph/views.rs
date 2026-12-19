@@ -145,6 +145,7 @@ pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) ->
         status,
         diagnostics: program.diagnostics.iter().map(diagnostic_line).collect(),
         imports: Words::of(program).imports,
+        cycles: Vec::new(),
         view: request,
     };
     View {
@@ -298,7 +299,7 @@ impl Index {
 /// over `third_party/a` and `third_party/b`. [`fold`] then folds the modules
 /// below it into it, as into any utility module. The program is copied only
 /// when there is such a utility.
-fn with_utility_directories<'p>(
+pub(super) fn with_utility_directories<'p>(
     program: &'p Program,
     utilities: &BTreeSet<String>,
 ) -> Cow<'p, Program> {
@@ -336,7 +337,7 @@ fn within(path: &str, directory: &str) -> bool {
 /// modules below its directory, so with `util` a utility, `util/math` and
 /// `util/text/ascii` are part of it in every view. The outermost utility
 /// wins. The root holds no other module: as a utility it stands alone.
-fn fold(program: &Program, utilities: &BTreeSet<String>) -> Vec<ModuleId> {
+pub(super) fn fold(program: &Program, utilities: &BTreeSet<String>) -> Vec<ModuleId> {
     let parents: Vec<(ModuleId, &str)> = program
         .modules
         .iter()
@@ -1207,7 +1208,7 @@ fn file_line(location: &Location) -> String {
     format!("{name}:{}", location.line)
 }
 
-fn source(program: &Program, location: &Location) -> SourceRef {
+pub(super) fn source(program: &Program, location: &Location) -> SourceRef {
     SourceRef {
         path: program.root.join(&location.file),
         line: location.line,

@@ -38,7 +38,12 @@ impl<'t> Analysis<'t> {
                     None => (top, top),
                 };
                 let binding = match self.resolve_module(file, dotted) {
-                    Some(_) => self.resolve_module(file, path),
+                    Some(found) => {
+                        if let Binding::Module(target) = found {
+                            self.project_import(file, node, target);
+                        }
+                        self.resolve_module(file, path)
+                    }
                     None => Some(library(self, dotted, path.to_string())),
                 };
                 if let Some(binding) = binding {
@@ -80,6 +85,16 @@ impl<'t> Analysis<'t> {
         let star = named(node).iter().any(|c| c.kind() == "wildcard_import");
         match self.resolve_module(file, &dotted) {
             Some(Binding::Module(m)) => {
+                let mut whole = names.is_empty();
+                for (name, _) in &names {
+                    match self.resolve_module(file, &format!("{dotted}.{name}")) {
+                        Some(Binding::Module(sub)) => self.project_import(file, node, sub),
+                        _ => whole = true,
+                    }
+                }
+                if whole {
+                    self.project_import(file, node, m);
+                }
                 for (name, alias) in names {
                     self.bind(file, scope, alias, Binding::From(m, name));
                 }
@@ -90,6 +105,9 @@ impl<'t> Analysis<'t> {
             Some(Binding::Package(package)) => {
                 for (name, alias) in names {
                     if let Some(binding) = self.resolve_module(file, &format!("{package}.{name}")) {
+                        if let Binding::Module(target) = binding {
+                            self.project_import(file, node, target);
+                        }
                         self.bind(file, scope, alias, binding);
                     }
                 }
@@ -108,6 +126,22 @@ impl<'t> Analysis<'t> {
                 }
             }
         }
+    }
+
+    /// Notes that `file` imports the project module `target`, and whether
+    /// the import runs when `file` loads, when a function runs, or only
+    /// for type checkers.
+    fn project_import(&mut self, file: FileId, node: Node<'t>, target: FileId) {
+        if target == file {
+            return;
+        }
+        let site = self.loc_in(file, node);
+        let kind = import_kind(self.files[file].src, node);
+        self.facts.uses.push(UseFact {
+            site,
+            target: UseTarget::File(self.files[target].relative.clone()),
+            kind,
+        });
     }
 
     /// The project module (or directory of modules) `dotted` names, seen
@@ -137,4 +171,29 @@ impl<'t> Analysis<'t> {
         }
         None
     }
+}
+
+/// When an import statement runs: inside a function or lambda it waits for
+/// a call; in the body of `if TYPE_CHECKING:` (or `typing.TYPE_CHECKING`)
+/// it never runs at all; anywhere else it runs as the module loads.
+fn import_kind(src: &str, node: Node) -> UseKind {
+    let mut child = node;
+    let mut kind = UseKind::Import;
+    while let Some(parent) = child.parent() {
+        match parent.kind() {
+            "function_definition" | "lambda" => return UseKind::DeferredImport,
+            "if_statement"
+                if field(parent, "consequence").is_some_and(|c| c.id() == child.id())
+                    && field(parent, "condition").is_some_and(|c| {
+                        let text = c.utf8_text(src.as_bytes()).unwrap_or_default().trim();
+                        text == "TYPE_CHECKING" || text.ends_with(".TYPE_CHECKING")
+                    }) =>
+            {
+                kind = UseKind::TypeCheckingImport;
+            }
+            _ => {}
+        }
+        child = parent;
+    }
+    kind
 }
