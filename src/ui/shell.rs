@@ -137,7 +137,7 @@ impl Shell {
         intents
     }
 
-    pub fn sidebar(&mut self, ui: &mut Ui, scene: &Scene) -> Vec<Intent> {
+    pub fn sidebar(&mut self, ui: &mut Ui, scene: &Scene, options: &ViewOptions) -> Vec<Intent> {
         let mut intents = Vec::new();
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         ScrollArea::vertical()
@@ -156,11 +156,17 @@ impl Shell {
                         ui.add_space(entry.depth as f32 * 14.0 + 4.0);
                         match &entry.target {
                             None => {
-                                ui.label(
-                                    RichText::new(format!("{}/", entry.label))
-                                        .monospace()
-                                        .color(theme::TEXT_FAINT),
-                                );
+                                let response = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{}/", entry.label))
+                                                .monospace()
+                                                .color(theme::TEXT_FAINT),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text("right-click: treat as a utility module");
+                                utility_menu(&response, &entry.path, options, &mut intents);
                             }
                             Some(target) => {
                                 let text = RichText::new(format!("{}/", entry.label)).monospace();
@@ -169,9 +175,11 @@ impl Shell {
                                 } else {
                                     text
                                 };
-                                if ui.selectable_label(entry.current, text).clicked() {
+                                let response = ui.selectable_label(entry.current, text);
+                                if response.clicked() {
                                     intents.push(Intent::Navigate(target.clone()));
                                 }
+                                utility_menu(&response, &entry.path, options, &mut intents);
                                 let mut counts = format!("{} · {}", entry.public, entry.internal);
                                 let mut hint = "public · internal functions".to_string();
                                 if !entry.folded.is_empty() {
@@ -478,6 +486,28 @@ fn details_list(ui: &mut Ui, details: &[Detail], can_open: bool, intents: &mut V
     }
 }
 
+/// The context menu of a sidebar tree entry: treat the module or directory
+/// at `path` as a utility, or stop.
+fn utility_menu(
+    response: &egui::Response,
+    path: &str,
+    options: &ViewOptions,
+    intents: &mut Vec<Intent>,
+) {
+    response.context_menu(|ui| {
+        let shown = if path.is_empty() { "(root)" } else { path };
+        let label = if options.utilities.contains(path) {
+            format!("Show {shown} with arrows")
+        } else {
+            format!("Treat {shown} as utility")
+        };
+        if ui.button(label).clicked() {
+            intents.push(Intent::ToggleUtility(path.to_string()));
+            ui.close();
+        }
+    });
+}
+
 /// Library tags and the utility modules.
 fn view_menu(ui: &mut Ui, options: &ViewOptions, intents: &mut Vec<Intent>) {
     ui.label(
@@ -503,9 +533,13 @@ fn view_menu(ui: &mut Ui, options: &ViewOptions, intents: &mut Vec<Intent>) {
     );
     if options.utilities.is_empty() {
         ui.label(
-            RichText::new("none: select a module and choose\n\"Treat as utility\"")
-                .small()
-                .color(theme::TEXT_DIM),
+            RichText::new(concat!(
+                "none: select a module and choose\n",
+                "\"Treat as utility\", or right-click\n",
+                "a directory in the sidebar",
+            ))
+            .small()
+            .color(theme::TEXT_DIM),
         );
     }
     for module in &options.utilities {

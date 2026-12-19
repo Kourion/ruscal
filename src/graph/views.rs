@@ -23,11 +23,12 @@
 //! not. A module view lists the libraries the module's files include. For a
 //! Python program the same reads "imported" and "declared" ([`Words`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::model::{
-    CallKind, FlowSource, FunctionId, FunctionKind, Language, LibraryInclude, Location, ModuleId,
-    Program, SlotId, SlotKind, Visibility,
+    CallKind, FlowSource, FunctionId, FunctionKind, Language, LibraryInclude, Location, Module,
+    ModuleId, Program, SlotId, SlotKind, Visibility,
 };
 use crate::scene::{
     Crumb, Detail, Edge, EdgeStyle, LibraryTags, NavEntry, Node, NodeRole, Scene, SiteEntry,
@@ -108,6 +109,8 @@ const MAX_DETAIL_LINES: usize = 60;
 const MAX_NODE_WIDTH: f32 = 300.0;
 
 pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) -> View {
+    let status = status(program);
+    let program = &*with_utility_directories(program, &options.utilities);
     let index = Index::new(program, options);
     let request = validate(program, &index, request);
     let mut builder = Builder::new(program, &index, options);
@@ -139,7 +142,7 @@ pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) ->
         nav: navigation(program, &index, &request),
         sites,
         sites_hidden,
-        status: status(program),
+        status,
         diagnostics: program.diagnostics.iter().map(diagnostic_line).collect(),
         imports: Words::of(program).imports,
         view: request,
@@ -290,6 +293,45 @@ impl Index {
     }
 }
 
+/// The program with a module without files for each utility that names a
+/// directory holding modules but no files of its own, such as `third_party`
+/// over `third_party/a` and `third_party/b`. [`fold`] then folds the modules
+/// below it into it, as into any utility module. The program is copied only
+/// when there is such a utility.
+fn with_utility_directories<'p>(
+    program: &'p Program,
+    utilities: &BTreeSet<String>,
+) -> Cow<'p, Program> {
+    let directories: Vec<&String> = utilities
+        .iter()
+        .filter(|u| !u.is_empty() && program.module_by_path(u).is_none())
+        .filter(|u| program.modules.iter().any(|m| within(&m.path, u)))
+        // An outer utility takes this one in.
+        .filter(|u| {
+            !utilities
+                .iter()
+                .any(|o| !o.is_empty() && o != *u && within(u, o))
+        })
+        .collect();
+    if directories.is_empty() {
+        return Cow::Borrowed(program);
+    }
+    let mut program = program.clone();
+    program
+        .modules
+        .extend(directories.into_iter().map(|path| Module {
+            path: path.clone(),
+            files: Vec::new(),
+        }));
+    Cow::Owned(program)
+}
+
+/// Whether module path `path` is `directory` or lies below it.
+fn within(path: &str, directory: &str) -> bool {
+    path.strip_prefix(directory)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Which module each module is shown as. A utility module takes in the
 /// modules below its directory, so with `util` a utility, `util/math` and
 /// `util/text/ascii` are part of it in every view. The outermost utility
@@ -309,11 +351,7 @@ fn fold(program: &Program, utilities: &BTreeSet<String>) -> Vec<ModuleId> {
         .map(|(i, m)| {
             parents
                 .iter()
-                .filter(|(_, parent)| {
-                    m.path
-                        .strip_prefix(parent)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                })
+                .filter(|(_, parent)| within(&m.path, parent))
                 .min_by_key(|(_, parent)| parent.len())
                 .map_or(i, |&(parent, _)| parent)
         })
@@ -1835,10 +1873,11 @@ fn navigation(program: &Program, index: &Index, request: &ViewRequest) -> Vec<Na
         };
         for depth in 0..parts.len().saturating_sub(1) {
             let prefix = parts[..=depth].join("/");
-            if program.module_by_path(&prefix).is_none() && listed.insert(prefix) {
+            if program.module_by_path(&prefix).is_none() && listed.insert(prefix.clone()) {
                 entries.push(NavEntry {
                     depth,
                     label: parts[depth].to_string(),
+                    path: prefix,
                     target: None,
                     public: 0,
                     internal: 0,
@@ -1855,6 +1894,7 @@ fn navigation(program: &Program, index: &Index, request: &ViewRequest) -> Vec<Na
         entries.push(NavEntry {
             depth: parts.len().saturating_sub(1),
             label: parts.last().map_or("(root)".to_string(), |p| p.to_string()),
+            path: path.clone(),
             target: Some(ViewRequest::Module {
                 path: path.clone(),
                 focus: None,

@@ -333,6 +333,8 @@ impl ExportFormat {
 pub struct NavEntry {
     pub depth: usize,
     pub label: String,
+    /// The directory or module path, `/`-separated; empty for the root.
+    pub path: String,
     /// `None` for directories that only group other modules.
     pub target: Option<ViewRequest>,
     pub public: usize,

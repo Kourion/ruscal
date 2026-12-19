@@ -334,8 +334,11 @@ arrows, adds a tag to each caller, and lists them in panels to the right of
 the graph. A utility module takes in every module below its directory, the
 outermost utility winning: `views` maps each module to the one it is shown
 as, and every view, the sidebar tree and every link go through that map, so
-a request for `util/math` opens `util`. The root never takes in other
-modules. The sidebar's list of indirect calls leaves out those a utility
+a request for `util/math` opens `util`. A utility that names a directory
+with modules below it but no files of its own, such as `third_party`, becomes
+a module without files for the view, so it takes them in the same way. A
+right-click on a directory or module in the sidebar tree makes it a
+utility. The root never takes in other modules. The sidebar's list of indirect calls leaves out those a utility
 module makes, unless the view is that module or in focus on the call. In
 the overview, a module that includes a library but calls nothing in it gets
 an include-only tag, drawn fainter with an "i" in its top right corner, and
