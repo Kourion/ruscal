@@ -60,6 +60,10 @@ pub struct ViewOptions {
     pub utilities: BTreeSet<String>,
     /// Which libraries appear as tags (and in the corner).
     pub libraries: LibraryTags,
+    /// A module's view leaves out its functions that have no arrow to or
+    /// from them, such as serialisation hooks only a library calls. Tags do
+    /// not count as arrows. A focused function always stays.
+    pub hide_unconnected: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -392,6 +396,9 @@ pub struct Scene {
     /// Indirect calls left out of `sites` because a utility module makes
     /// them.
     pub sites_hidden: usize,
+    /// Functions left out of a module's view because nothing connects them
+    /// ([`ViewOptions::hide_unconnected`]).
+    pub unconnected_hidden: usize,
     pub status: Status,
     pub diagnostics: Vec<String>,
     /// Files import libraries (Python) rather than include them: the

@@ -112,6 +112,7 @@ impl Shell {
                 {
                     intents.push(Intent::Fit);
                 }
+                unconnected_button(ui, scene, options, &mut intents);
                 ui.separator();
                 match notice {
                     Some(notice) => {
@@ -508,7 +509,41 @@ fn utility_menu(
     });
 }
 
-/// Library tags and the utility modules.
+/// Shows or hides the functions of a module's view that have no arrow to or
+/// from them; enabled in a module's view only.
+fn unconnected_button(
+    ui: &mut Ui,
+    scene: &Scene,
+    options: &ViewOptions,
+    intents: &mut Vec<Intent>,
+) {
+    let in_module = matches!(scene.view, ViewRequest::Module { .. });
+    let hidden = scene.unconnected_hidden;
+    let label = if options.hide_unconnected && hidden > 0 {
+        format!("Hide unconnected ({hidden})")
+    } else {
+        "Hide unconnected".to_string()
+    };
+    let hover = match (options.hide_unconnected, hidden) {
+        (false, _) => "Hide the functions with no arrow to or from them".to_string(),
+        (true, 0) => "No function is hidden here. Click to show all functions".to_string(),
+        (true, 1) => "1 function with no arrow is hidden. Click to show it".to_string(),
+        (true, n) => format!("{n} functions with no arrow are hidden. Click to show them"),
+    };
+    if ui
+        .add_enabled(
+            in_module,
+            egui::Button::selectable(options.hide_unconnected, label),
+        )
+        .on_hover_text(hover)
+        .on_disabled_hover_text("Open a module to hide its functions with no arrow")
+        .clicked()
+    {
+        intents.push(Intent::ToggleUnconnected);
+    }
+}
+
+/// Library tags, unconnected functions and the utility modules.
 fn view_menu(ui: &mut Ui, options: &ViewOptions, intents: &mut Vec<Intent>) {
     ui.label(
         RichText::new("Library tags")
@@ -524,6 +559,16 @@ fn view_menu(ui: &mut Ui, options: &ViewOptions, intents: &mut Vec<Intent>) {
             intents.push(Intent::SetLibraries(value));
             ui.close();
         }
+    }
+    ui.separator();
+    let mut hide = options.hide_unconnected;
+    if ui
+        .checkbox(&mut hide, "Hide unconnected functions")
+        .on_hover_text("In a module's view, leave out the functions with no arrow to or from them")
+        .clicked()
+    {
+        intents.push(Intent::ToggleUnconnected);
+        ui.close();
     }
     ui.separator();
     ui.label(

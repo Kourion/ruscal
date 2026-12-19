@@ -172,6 +172,10 @@ impl App {
                 self.options.libraries = libraries;
                 self.send(self.scene.view.clone());
             }
+            Intent::ToggleUnconnected => {
+                self.options.hide_unconnected = !self.options.hide_unconnected;
+                self.send(self.scene.view.clone());
+            }
             Intent::Select(selection) => self.selection = selection,
             Intent::OpenSource(source) => match &self.open_source {
                 Some(open) => match open(&source) {

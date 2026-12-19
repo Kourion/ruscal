@@ -54,6 +54,7 @@ fn main() {
         extra_args: args.extra_args.clone(),
         exclude: args.exclude.clone(),
         languages,
+        exclude_functions: args.exclude_functions.clone(),
     };
 
     if args.report || args.export.is_some() {
@@ -184,7 +185,7 @@ fn languages(args: &cli::Args) -> Result<Vec<model::Language>, String> {
 }
 
 /// `--report` and `--export`: analyse once, write, exit.
-/// `--utility` and `--libraries` as view options.
+/// `--utility`, `--libraries` and `--hide-unconnected` as view options.
 fn view_options(args: &cli::Args) -> Result<scene::ViewOptions, String> {
     let libraries = scene::LibraryTags::parse(&args.libraries).ok_or(format!(
         "--libraries {:?}: expected none, added or all",
@@ -203,6 +204,7 @@ fn view_options(args: &cli::Args) -> Result<scene::ViewOptions, String> {
             })
             .collect(),
         libraries,
+        hide_unconnected: args.hide_unconnected,
     })
 }
 
