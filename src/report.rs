@@ -241,3 +241,212 @@ fn taken_at(program: &Program, function: FunctionId) -> String {
         format!("(taken at {})", sites.join(", "))
     }
 }
+
+/// The whole program as text, for comparing two analyses (`--dump-model`):
+/// every module, function, call, slot, flow, indirect call site, library,
+/// library call, include, diagnostic and count, with each reference written
+/// as the key, path or name it points to and each list sorted. Two analyses
+/// that found the same things give the same text, in whatever order they
+/// found them. Timings are left out.
+pub fn dump(program: &Program) -> String {
+    let function = |id: FunctionId| program.functions[id].key.as_str();
+    let slot = |id: usize| program.slots[id].key.as_str();
+    let module = |id: usize| program.modules[id].path.as_str();
+    let library = |id: usize| program.libraries[id].name.as_str();
+    let sorted = |mut lines: Vec<String>| {
+        lines.sort();
+        lines
+    };
+    let keys = |ids: &[FunctionId]| sorted(ids.iter().map(|&f| function(f).to_string()).collect());
+
+    let mut sections: Vec<(&str, Vec<String>)> = Vec::new();
+    sections.push((
+        "LANGUAGES",
+        program.languages.iter().map(|l| format!("{l:?}")).collect(),
+    ));
+    sections.push((
+        "MODULES",
+        sorted(
+            program
+                .modules
+                .iter()
+                .map(|m| format!("{:?} files {:?}", m.path, m.files))
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "FUNCTIONS",
+        sorted(
+            program
+                .functions
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{:?} name {:?} qualified {:?} signature {:?} {:?} module {:?} at {:?} {:?} virtual {} body {} enclosing {:?} overridden by {:?}",
+                        f.key,
+                        f.name,
+                        f.qualified,
+                        f.signature,
+                        f.kind,
+                        module(f.module),
+                        f.location,
+                        f.visibility,
+                        f.is_virtual,
+                        f.has_body,
+                        f.enclosing.map(function),
+                        keys(&f.overridden_by),
+                    )
+                })
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "CALLS",
+        sorted(
+            program
+                .calls
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{:?} -> {:?} {:?} at {:?} via {:?}",
+                        function(c.caller),
+                        function(c.callee),
+                        c.kind,
+                        c.site,
+                        c.via.map(slot),
+                    )
+                })
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "SLOTS",
+        sorted(
+            program
+                .slots
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{:?} name {:?} {:?} at {:?} owner {:?} targets {:?}",
+                        s.key,
+                        s.name,
+                        s.kind,
+                        s.location,
+                        s.owner.map(function),
+                        keys(&s.targets),
+                    )
+                })
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "FLOWS",
+        sorted(
+            program
+                .flows
+                .iter()
+                .map(|f| {
+                    let from = match f.from {
+                        FlowSource::Function(id) => format!("function {:?}", function(id)),
+                        FlowSource::Slot(id) => format!("slot {:?}", slot(id)),
+                    };
+                    format!("{from} -> {:?} at {:?}", slot(f.to), f.site)
+                })
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "INDIRECT SITES",
+        sorted(
+            program
+                .indirect_sites
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{:?} slot {:?} {:?} at {:?} text {:?} targets {:?}",
+                        function(s.caller),
+                        slot(s.slot),
+                        s.kind,
+                        s.site,
+                        s.text,
+                        keys(&s.targets),
+                    )
+                })
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "LIBRARIES",
+        sorted(
+            program
+                .libraries
+                .iter()
+                .map(|l| format!("{:?} linked as {:?}", l.name, l.linked_as))
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "LIBRARY CALLS",
+        sorted(
+            program
+                .library_calls
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{:?} -> {:?} {:?} at {:?}",
+                        function(c.caller),
+                        library(c.library),
+                        c.function,
+                        c.site,
+                    )
+                })
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "LIBRARY INCLUDES",
+        sorted(
+            program
+                .library_includes
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{:?} in {:?} at {:?} header {:?} found {}",
+                        library(i.library),
+                        module(i.module),
+                        i.site,
+                        i.header,
+                        i.found,
+                    )
+                })
+                .collect(),
+        ),
+    ));
+    sections.push((
+        "DIAGNOSTICS",
+        sorted(
+            program
+                .diagnostics
+                .iter()
+                .map(|d| format!("{:?} {:?}", d.location, d.message))
+                .collect(),
+        ),
+    ));
+    let stats = &program.stats;
+    sections.push((
+        "COUNTS",
+        vec![format!(
+            "units {} files {} unresolved calls {} calls by name {}",
+            stats.translation_units, stats.files, stats.unresolved_calls, stats.by_name_calls
+        )],
+    ));
+
+    let mut out = format!("root {:?}\n", program.root);
+    for (title, lines) in sections {
+        let _ = writeln!(out, "{title} ({})", lines.len());
+        for line in lines {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
+    out
+}

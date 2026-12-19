@@ -57,7 +57,7 @@ fn main() {
         languages,
     };
 
-    if args.report || args.export.is_some() {
+    if args.report || args.export.is_some() || args.dump_model.is_some() {
         if let Err(message) = one_shot(&args, &settings, &options) {
             eprintln!("ruscal: {message}");
             std::process::exit(1);
@@ -187,7 +187,7 @@ fn languages(args: &cli::Args) -> Result<Vec<model::Language>, String> {
     Ok(languages)
 }
 
-/// `--report` and `--export`: analyse once, write, exit.
+/// `--report`, `--export` and `--dump-model`: analyse once, write, exit.
 /// `--utility` and `--libraries` as view options.
 fn view_options(args: &cli::Args) -> Result<scene::ViewOptions, String> {
     let libraries = scene::LibraryTags::parse(&args.libraries).ok_or(format!(
@@ -216,6 +216,10 @@ fn one_shot(
     options: &scene::ViewOptions,
 ) -> Result<(), String> {
     let program = analysis::analyze_once(settings)?;
+    if let Some(path) = &args.dump_model {
+        std::fs::write(path, report::dump(&program))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
     if args.report {
         print!("{}", report::render(&program));
     }

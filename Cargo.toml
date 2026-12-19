@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 clang = { version = "2.1", features = ["clang_10_0", "runtime"] }
+# The loaded libclang is per thread; parsing threads share it.
+clang-sys = { version = "1.9", features = ["clang_10_0", "runtime"] }
 clap = { version = "4.6", features = ["derive"] }
 crossbeam-channel = "0.5"
 epaint_default_fonts = "0.38"

@@ -12,7 +12,9 @@ ruscal runs four threads:
 2. The analysis thread owns libclang, rust-analyzer and the Python parser.
    It waits for the languages to analyse, which the window asks for when a
    folder holds a Python project next to a C++ or Rust one, then turns each
-   batch into a `model::Program`.
+   batch into a `model::Program`. For the slow parts it starts one helper
+   thread per core: C++ translation units, rust-analyzer's name resolution
+   and type inference, and Python parsing.
 3. The graph thread turns the latest program and the latest request into a
    laid-out `scene::Scene`.
 4. The window runs on the main thread. It draws scenes and sends requests,
@@ -62,7 +64,9 @@ sequence.
 
 ## C++ analysis
 
-libclang parses each translation unit. Sources end in `.cpp`, `.cc`, `.cxx`,
+libclang parses each translation unit, several at once, each thread with an
+index of its own. The facts of the units are merged in file order, so the
+result does not depend on which thread finished first. Sources end in `.cpp`, `.cc`, `.cxx`,
 `.c++`, `.cp` or `.C`, and headers in `.h`, `.hh`, `.hpp`, `.hxx`, `.h++`,
 `.ipp`, `.inl`, `.tpp` or `.tcc`. ruscal walks only declarations in files under
 the project root.
@@ -181,14 +185,19 @@ build scripts. Files below a directory named `target` are skipped only when
 that directory is a Cargo build directory, so a module may be called
 `target`.
 
+Before the walk, rust-analyzer resolves the names of the workspace and its
+dependencies, then infers the types of the workspace's function bodies, on
+every core. The walk then finds those results ready. They are the same
+whichever thread computed them.
+
 The workspace stays loaded between runs. The first analysis of ruscal's own
-code takes about 15 seconds, and later edits take 0.5 to 2 seconds.
+code takes about 7 seconds on 4 cores, and later edits take 0.5 to 2 seconds.
 
 ![Function values in the Rust sample](docs/rust-pointers.png)
 
 ## Python analysis
 
-tree-sitter parses every `.py` file outside virtual environments and package
+tree-sitter parses every `.py` file, on every core, outside virtual environments and package
 directories; after a change only the changed files are parsed again. A
 package, a folder with an `__init__.py`, is a module named after its import
 name (`src/pantry/kitchen` is `pantry/kitchen`), and its `__init__.py`
@@ -421,7 +430,11 @@ ruscal itself.
 cargo test                                   # analysis, layout, export and the samples
 cargo test stress -- --ignored --nocapture   # layout on 3,000 random graphs
 cargo clippy
+scripts/compare-analysis.sh OLD_BINARY NEW_BINARY ../project...  # same analysis, and how fast
 ```
+
+`--dump-model FILE`, a hidden flag, writes the whole analysis sorted, with
+references as keys, so two builds can be compared.
 
 The rust-analyzer crates are pinned to 0.0.349, the newest release that builds
 with Rust 1.95 to 1.97. `Cargo.lock` pins their `salsa` dependency to 0.28.2,
