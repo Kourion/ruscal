@@ -137,3 +137,25 @@ impl<'t> Analysis<'t> {
         }
     }
 }
+
+/// `a.b` → `a`; `a` → `` (`None` for the root).
+fn parent_dir(dir: &str) -> Option<&str> {
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir.rsplit_once('/').map_or("", |(parent, _)| parent))
+    }
+}
+
+/// `dir/name`, or `name` in the root.
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn split_file(relative: &str) -> (&str, &str) {
+    relative.rsplit_once('/').unwrap_or(("", relative))
+}
