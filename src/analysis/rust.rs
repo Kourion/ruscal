@@ -96,6 +96,7 @@ impl Workspace {
         };
         let (db, vfs, _) = load_workspace_at(root, &cargo, &load, &|_| {})
             .map_err(|e| format!("cannot load the Cargo workspace: {e:#}"))?;
+        prime(&db, &vfs, root);
         Ok(Workspace {
             db,
             vfs,
@@ -145,6 +146,87 @@ impl Workspace {
         facts.parse_seconds = started.elapsed().as_secs_f64();
         facts
     }
+}
+
+/// Computes ahead, on every core, what the walk would otherwise compute on
+/// one thread as it goes: the name resolution of the workspace's crates and
+/// everything they depend on, then the types in the workspace's function
+/// bodies. rust-analyzer keeps the results, and they are the same whichever
+/// thread computed them, so the walk only finds more of them ready.
+fn prime(db: &RootDatabase, vfs: &Vfs, root: &Path) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if threads < 2 {
+        return;
+    }
+    let started = Instant::now();
+    let local: Vec<Crate> = Crate::all(db)
+        .into_iter()
+        .filter(|k| k.origin(db).is_local())
+        .collect();
+    // The workspace's crates and their dependencies, transitively: the
+    // crates the walk needs resolved.
+    let mut scope = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = local.clone();
+    while let Some(krate) = stack.pop() {
+        if seen.insert(krate) {
+            scope.push(krate.into());
+            stack.extend(krate.dependencies(db).into_iter().map(|d| d.krate));
+        }
+    }
+    ra_ap_ide_db::prime_caches::parallel_prime_caches(db, &scope, threads, &|_| {});
+    let resolved = started.elapsed().as_secs_f64();
+
+    // The workspace's own source files, as the walk picks them.
+    let files: Vec<FileId> = vfs
+        .iter()
+        .filter(|(_, path)| {
+            path.as_path().is_some_and(|path| {
+                let path = Path::new(path.as_str());
+                path.extension().is_some_and(|e| e == "rs")
+                    && path
+                        .strip_prefix(root)
+                        .is_ok_and(|relative| !in_build_directory(root, relative))
+            })
+        })
+        .map(|(file_id, _)| file_id)
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(files.len()) {
+            let db = db.clone();
+            let (files, next, local) = (&files, &next, &local);
+            scope.spawn(move || {
+                ra_ap_hir::attach_db(&db, || {
+                    let sema = Semantics::new(&db);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&file_id) = files.get(i) else { break };
+                        let Some(module) = sema.file_to_module_def(file_id) else {
+                            continue;
+                        };
+                        if !local.contains(&module.krate(&db)) {
+                            continue;
+                        }
+                        let source = sema.parse(sema.attach_first_edition(file_id));
+                        for node in source.syntax().descendants() {
+                            let Some(function) = ast::Fn::cast(node) else {
+                                continue;
+                            };
+                            if let Some(def) = sema.to_fn_def(&function) {
+                                // Asking for the first type infers the body.
+                                let _ = DefWithBody::from(def).expression_types(&db).next();
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    });
+    crate::debug!(
+        "Rust workspace primed on {threads} threads: names in {resolved:.2}s, types in {:.2}s",
+        started.elapsed().as_secs_f64() - resolved
+    );
 }
 
 struct FileInfo {

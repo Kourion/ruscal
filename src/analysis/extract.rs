@@ -21,6 +21,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use clang::diagnostic::Severity;
@@ -40,6 +41,8 @@ const MAX_DIAGNOSTICS_PER_TU: usize = 20;
 pub struct Extractor<'c> {
     /// The libclang index, or why libclang could not be loaded.
     index: Result<Index<'c>, String>,
+    /// libclang, when loaded: more threads make indexes of their own.
+    clang: Option<&'c Clang>,
 }
 
 /// Loads libclang and runs `body` with an extractor. libclang can be loaded
@@ -54,20 +57,94 @@ pub fn with_extractor<R>(body: impl FnOnce(&mut Extractor<'_>) -> R) -> R {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match Clang::new() {
-        Ok(clang) => {
-            let index = Index::new(&clang, false, false);
-            body(&mut Extractor { index: Ok(index) })
-        }
+        Ok(clang) => body(&mut Extractor {
+            index: Ok(Index::new(&clang, false, false)),
+            clang: Some(&clang),
+        }),
         Err(e) => body(&mut Extractor {
             index: Err(format!("cannot load libclang: {e}")),
+            clang: None,
         }),
     }
 }
 
-impl Extractor<'_> {
+/// `Clang` only marks that libclang is loaded; it holds nothing. libclang
+/// parses on several threads at once as long as each has an index and
+/// translation units of its own, which is how [`Extractor::extract_parallel`]
+/// uses it.
+struct SharedClang<'c>(&'c Clang);
+
+// SAFETY: see above. Every thread makes its own `Index`, and nothing
+// libclang returns leaves the thread that made it.
+unsafe impl Sync for SharedClang<'_> {}
+
+/// Stack of each parsing thread: the walk recurses over the syntax tree, and
+/// one-shot runs used to walk on the main thread.
+const PARSER_STACK: usize = 8 << 20;
+
+impl<'c> Extractor<'c> {
     /// Whether C++ can be parsed; the reason when not.
     pub fn check(&self) -> Result<(), String> {
         self.index.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    /// Runs `work` for every index below `count`, on one thread per core,
+    /// each with an extractor of its own. The results come back in order.
+    pub fn extract_parallel<T: Send>(
+        &mut self,
+        count: usize,
+        work: impl Fn(usize, &mut Extractor<'_>) -> T + Sync,
+    ) -> Vec<T> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(count);
+        let Some(clang) = self.clang.filter(|_| threads > 1) else {
+            return (0..count).map(|i| work(i, self)).collect();
+        };
+        let shared = SharedClang(clang);
+        // libclang's functions are loaded per thread.
+        let library = clang_sys::get_library();
+        let next = AtomicUsize::new(0);
+        let mut results: Vec<Option<T>> = (0..count).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|n| {
+                    let (shared, library, next, work) = (&shared, library.clone(), &next, &work);
+                    std::thread::Builder::new()
+                        .name(format!("clang-{n}"))
+                        .stack_size(PARSER_STACK)
+                        .spawn_scoped(scope, move || {
+                            clang_sys::set_library(library);
+                            let mut extractor = Extractor {
+                                index: Ok(Index::new(shared.0, false, false)),
+                                clang: Some(shared.0),
+                            };
+                            let mut done = Vec::new();
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= count {
+                                    break;
+                                }
+                                done.push((i, work(i, &mut extractor)));
+                            }
+                            done
+                        })
+                        .expect("spawn a parsing thread")
+                })
+                .collect();
+            for worker in workers {
+                let done = worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                for (i, result) in done {
+                    results[i] = Some(result);
+                }
+            }
+        });
+        results
+            .into_iter()
+            .map(|r| r.expect("every unit was parsed"))
+            .collect()
     }
 
     /// Parses one translation unit and returns its facts. `root` must be the

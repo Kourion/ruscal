@@ -38,7 +38,7 @@ mod rust;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -148,7 +148,12 @@ fn with_languages<R>(
 pub fn analyze_once(settings: &Settings) -> Result<Program, String> {
     let languages = resolve_languages(settings)?;
     with_languages(&languages, |extractor| {
-        Session::new(settings.clone(), languages.clone()).refresh(extractor, None)
+        let mut session = Session::new(settings.clone(), languages.clone());
+        let program = session.refresh(extractor, None);
+        // Freeing a loaded Rust workspace takes about a second; the caller
+        // need not wait for it.
+        std::thread::spawn(move || drop(session));
+        program
     })
 }
 
@@ -326,7 +331,7 @@ impl Session {
             crate::warn!("{reason}; analysing only the Rust part");
             units.clear();
         }
-        let mut extractor = extractor.filter(|_| !units.is_empty());
+        let extractor = extractor.filter(|_| !units.is_empty());
         if let Some(db) = &project.database {
             info!("using compilation database {}", db.display());
         }
@@ -370,70 +375,31 @@ impl Session {
             self.libraries = project.libraries.clone();
         }
         let known: Vec<String> = project.libraries.iter().map(|l| l.name.clone()).collect();
-        let mut parsed = 0;
-        let mut headers: Option<Vec<PathBuf>> = None;
-        for spec in &units {
-            let stale = match (self.cache.get(&spec.file), changed) {
+        let stale: Vec<&TuSpec> = units
+            .iter()
+            .filter(|spec| match (self.cache.get(&spec.file), changed) {
                 (None, _) | (_, None) => true,
                 (Some((old_spec, facts)), Some(_)) => {
-                    old_spec != spec
+                    old_spec != *spec
                         || facts
                             .files
                             .iter()
                             .chain(&facts.included_files)
                             .any(|f| changed_files.contains(f))
                 }
-            };
-            if !stale {
-                continue;
+            })
+            .collect();
+        let mut parsed = 0;
+        if let Some(extractor) = extractor {
+            let headers = OnceLock::new();
+            let headers = || headers.get_or_init(|| project::headers(&project.root, &s.exclude));
+            let extracted = extractor.extract_parallel(stale.len(), |i, extractor| {
+                extract_unit(extractor, &project.root, stale[i], &known, &headers)
+            });
+            for (spec, facts) in stale.into_iter().zip(extracted) {
+                self.cache.insert(spec.file.clone(), (spec.clone(), facts));
+                parsed += 1;
             }
-            let Some(extractor) = extractor.as_deref_mut() else {
-                break;
-            };
-            let mut facts = extractor.extract(&project.root, spec, &known);
-            // Headers the compiler did not find, but the project has: parse
-            // again with their directories, a few rounds deep, since the
-            // headers found may include more.
-            let mut adjusted = spec.clone();
-            for _ in 0..3 {
-                let missing = missing_includes(&facts);
-                if missing.is_empty() {
-                    break;
-                }
-                let headers =
-                    headers.get_or_insert_with(|| project::headers(&project.root, &s.exclude));
-                let mut added = Vec::new();
-                for include in missing {
-                    if let Some(dir) =
-                        project::include_dir_for(&project.root, headers, &include, &spec.file)
-                    {
-                        let flag = format!("-I{}", dir.display());
-                        if !adjusted.args.contains(&flag) {
-                            added.push(include);
-                            adjusted.args.push(flag);
-                        }
-                    }
-                }
-                if added.is_empty() {
-                    break;
-                }
-                crate::debug!(
-                    "{}: found {} in the project; parsing again",
-                    spec.file.display(),
-                    added.join(", ")
-                );
-                facts = extractor.extract(&project.root, &adjusted, &known);
-            }
-            crate::debug!(
-                "{}: {} functions, {} calls, {} flows in {:.2}s",
-                spec.file.display(),
-                facts.functions.len(),
-                facts.calls.len(),
-                facts.flows.len(),
-                facts.parse_seconds
-            );
-            self.cache.insert(spec.file.clone(), (spec.clone(), facts));
-            parsed += 1;
         }
 
         let rust_stale = match (&self.rust, changed) {
@@ -574,6 +540,55 @@ impl Session {
         );
         Ok(program)
     }
+}
+
+/// Parses one translation unit. Headers the compiler did not find, but the
+/// project has, are added with their directories and the unit is parsed
+/// again, a few rounds deep, since the headers found may include more.
+fn extract_unit<'h>(
+    extractor: &mut Extractor<'_>,
+    root: &Path,
+    spec: &TuSpec,
+    known: &[String],
+    headers: &impl Fn() -> &'h Vec<PathBuf>,
+) -> TuFacts {
+    let mut facts = extractor.extract(root, spec, known);
+    let mut adjusted = spec.clone();
+    for _ in 0..3 {
+        let missing = missing_includes(&facts);
+        if missing.is_empty() {
+            break;
+        }
+        let headers = headers();
+        let mut added = Vec::new();
+        for include in missing {
+            if let Some(dir) = project::include_dir_for(root, headers, &include, &spec.file) {
+                let flag = format!("-I{}", dir.display());
+                if !adjusted.args.contains(&flag) {
+                    added.push(include);
+                    adjusted.args.push(flag);
+                }
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        crate::debug!(
+            "{}: found {} in the project; parsing again",
+            spec.file.display(),
+            added.join(", ")
+        );
+        facts = extractor.extract(root, &adjusted, known);
+    }
+    crate::debug!(
+        "{}: {} functions, {} calls, {} flows in {:.2}s",
+        spec.file.display(),
+        facts.functions.len(),
+        facts.calls.len(),
+        facts.flows.len(),
+        facts.parse_seconds
+    );
+    facts
 }
 
 /// Headers named in "'x/y.hpp' file not found" diagnostics.
