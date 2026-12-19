@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use eframe::egui::{self, RichText, ScrollArea, Ui};
 
+use super::cycles::CyclesWindow;
 use super::intent::{Intent, Selection};
 use super::theme;
 use crate::logging::{self, Level};
@@ -31,6 +32,7 @@ pub struct Shell {
 }
 
 impl Shell {
+    #[allow(clippy::too_many_arguments)]
     pub fn top_bar(
         &mut self,
         ui: &mut Ui,
@@ -38,6 +40,7 @@ impl Shell {
         options: &ViewOptions,
         can_go_back: bool,
         log_open: &mut bool,
+        cycles: &mut CyclesWindow,
         notice: Option<&Notice>,
     ) -> Vec<Intent> {
         let mut intents = Vec::new();
@@ -89,6 +92,7 @@ impl Shell {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.toggle_value(log_open, "Log");
+                cycles.button(ui, scene);
                 ui.menu_button("Export", |ui| {
                     ui.label(
                         RichText::new("Editable in draw.io")

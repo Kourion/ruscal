@@ -62,7 +62,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use super::facts::{
     Access, CallFact, Callee, FlowFact, FnFact, FnKind, IndirectKind, LibraryCallFact,
-    LibraryIncludeFact, Loc, SlotFact, SlotKindFact, TuFacts, Val,
+    LibraryIncludeFact, Loc, SlotFact, SlotKindFact, TuFacts, UseFact, UseKind, UseTarget, Val,
 };
 use super::pyproject::Declared;
 

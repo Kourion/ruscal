@@ -30,13 +30,13 @@ use super::by_name;
 use super::extract;
 use super::facts::{
     Access, BuildLibrary, CallFact, Callee, FnFact, FnKind, IndirectKind, LibraryIncludeFact, Loc,
-    SlotKindFact, Span, TuFacts, Val,
+    SlotKindFact, Span, TuFacts, UseKind, UseTarget, Val,
 };
 use super::points_to::{Dispatch, Node, Operand, Problem, Solution, Value};
 use crate::model::{
-    Call, CallKind, Diagnostic, Flow, FlowSource, Function, FunctionId, FunctionKind, IndirectSite,
-    Library, LibraryCall, LibraryInclude, Location, Module, ModuleId, Program, Slot, SlotKind,
-    Stats, Visibility,
+    Call, CallKind, Dependency, DependencyKind, Diagnostic, Flow, FlowSource, Function, FunctionId,
+    FunctionKind, IndirectSite, Library, LibraryCall, LibraryInclude, Location, Module, ModuleId,
+    Program, Slot, SlotKind, Stats, Visibility,
 };
 
 /// Everything known after merging, plus the points-to problem to solve.
@@ -45,6 +45,7 @@ pub struct Linked {
     libraries: Vec<Library>,
     library_calls: Vec<LibraryCall>,
     library_includes: Vec<LibraryInclude>,
+    dependencies: Vec<Dependency>,
     modules: Vec<Module>,
     functions: Vec<Function>,
     calls: Vec<Call>,
@@ -121,6 +122,7 @@ pub fn prepare(root: &Path, units: &[&TuFacts], build: &[BuildLibrary]) -> Linke
     let library_includes = library_includes(units, &builder.module_map, &builder.modules);
     let (libraries, library_calls, library_includes) =
         libraries(build, library_calls, library_includes, &builder.modules);
+    let dependencies = dependencies(units);
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut seen = HashSet::new();
     for unit in units {
@@ -145,6 +147,7 @@ pub fn prepare(root: &Path, units: &[&TuFacts], build: &[BuildLibrary]) -> Linke
         libraries,
         library_calls,
         library_includes,
+        dependencies,
         modules: builder.modules,
         functions: builder.functions,
         calls: builder.calls,
@@ -166,6 +169,7 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
         libraries,
         library_calls,
         library_includes,
+        dependencies,
         modules,
         functions,
         mut calls,
@@ -285,6 +289,7 @@ pub fn assemble(linked: Linked, solution: &Solution, root: &Path, generation: u6
         libraries,
         library_calls,
         library_includes,
+        dependencies,
         diagnostics,
         stats,
     }
@@ -330,6 +335,55 @@ fn library_calls(
         }
     }
     (found, promoted)
+}
+
+/// Where project files name other project files: one per file, file named
+/// and kind, at the first place. A forward declaration names the file that
+/// defines its type; one of a type the project does not define is left out.
+fn dependencies(units: &[&TuFacts]) -> Vec<Dependency> {
+    let mut defined: BTreeMap<&str, &Loc> = BTreeMap::new();
+    for unit in units {
+        for (usr, loc) in &unit.type_definitions {
+            defined
+                .entry(usr.as_str())
+                .and_modify(|kept| *kept = (*kept).min(loc))
+                .or_insert(loc);
+        }
+    }
+    let mut first: BTreeMap<(&str, &str, DependencyKind), &Loc> = BTreeMap::new();
+    for unit in units {
+        for used in &unit.uses {
+            let target = match &used.target {
+                UseTarget::File(file) => file.as_str(),
+                UseTarget::Type(usr) => match defined.get(usr.as_str()) {
+                    Some(loc) => loc.file.as_str(),
+                    None => continue,
+                },
+            };
+            if target == used.site.file {
+                continue;
+            }
+            let kind = match used.kind {
+                UseKind::Include => DependencyKind::Include,
+                UseKind::ForwardDeclaration => DependencyKind::ForwardDeclaration,
+                UseKind::Import => DependencyKind::Import,
+                UseKind::DeferredImport => DependencyKind::DeferredImport,
+                UseKind::TypeCheckingImport => DependencyKind::TypeCheckingImport,
+            };
+            first
+                .entry((used.site.file.as_str(), target, kind))
+                .and_modify(|kept| *kept = (*kept).min(&used.site))
+                .or_insert(&used.site);
+        }
+    }
+    first
+        .into_iter()
+        .map(|((_, target, kind), site)| Dependency {
+            kind,
+            site: location(site),
+            target: target.to_string(),
+        })
+        .collect()
 }
 
 /// One include per (file, library), with the module of the file. A header

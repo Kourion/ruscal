@@ -356,6 +356,83 @@ pub struct SiteEntry {
     pub current: bool,
 }
 
+/// Whether a circular dependency joins modules or files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CycleLevel {
+    #[default]
+    Modules,
+    Files,
+}
+
+/// How a loop of dependencies closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CycleKind {
+    /// Every member is on a loop of plain links: includes, imports at
+    /// module level and direct calls.
+    Plain,
+    /// Some members are on a loop of plain links ([`Cycle::plain`]); the
+    /// others join it only through a trick.
+    Partly,
+    /// No loop of plain links: it closes only through a trick, such as a
+    /// forward declaration, an import inside a function or a virtual call.
+    Hidden,
+}
+
+/// Modules or files that depend on each other in a loop: a strongly
+/// connected group of the dependency graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cycle {
+    /// Stable across re-analyses while the members stay the same.
+    pub key: String,
+    pub level: CycleLevel,
+    /// Found with calls made at run time (virtual, through pointers or
+    /// callables, generic) and calls found by name counted as links.
+    pub runtime_calls: bool,
+    pub kind: CycleKind,
+    /// Module paths or files, sorted.
+    pub members: Vec<String>,
+    /// The members on loops of plain links.
+    pub plain: Vec<String>,
+    /// One shortest loop: each member depends on the next, and the last on
+    /// the first.
+    pub path: Vec<String>,
+    /// The modules of the members (the members themselves for modules).
+    pub modules: Vec<String>,
+    /// The tricks the hidden links between members are made of, such as
+    /// "forward declaration".
+    pub tricks: Vec<String>,
+    /// Tricks used on links that are plain anyway, such as a forward
+    /// declaration in a header whose source includes the other header.
+    pub also: Vec<String>,
+    /// Something about the languages involved, such as Rust compiling a
+    /// crate's modules together.
+    pub note: Option<String>,
+    /// Every link between two members.
+    pub links: Vec<CycleLink>,
+}
+
+/// One member depends on another.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CycleLink {
+    pub from: String,
+    pub to: String,
+    /// Made only through tricks.
+    pub hidden: bool,
+    /// What makes the link, as "2 includes, 1 direct call".
+    pub summary: String,
+    /// The first place of each kind of link.
+    pub evidence: Vec<CycleEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CycleEvidence {
+    /// "include", "forward declaration", "virtual call".
+    pub label: String,
+    /// Whether this kind of link is a trick.
+    pub trick: bool,
+    pub source: SourceRef,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub busy: bool,
@@ -397,4 +474,7 @@ pub struct Scene {
     /// Files import libraries (Python) rather than include them: the
     /// legend's words.
     pub imports: bool,
+    /// Circular dependencies of the whole program, whatever the view: for
+    /// modules and files, each with and without calls made at run time.
+    pub cycles: Vec<Cycle>,
 }

@@ -34,6 +34,8 @@ pub const TEXT: Rgb = Rgb(0xdd, 0xdd, 0xe0);
 pub const TEXT_DIM: Rgb = Rgb(0x96, 0x96, 0x9e);
 pub const TEXT_FAINT: Rgb = Rgb(0x66, 0x66, 0x6e);
 pub const ERROR: Rgb = Rgb(0xff, 0x6b, 0x5a);
+/// Marks the circular dependency chosen in its window.
+pub const CYCLE: Rgb = Rgb(0xf0, 0x6e, 0xc8);
 
 /// How a node is drawn.
 #[derive(Debug, Clone, Copy)]

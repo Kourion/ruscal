@@ -5,6 +5,7 @@
 //! - `intent` what the parts below ask the app to do
 //! - `shell`  panels around the graph (navigation, inspector, log)
 //! - `canvas` the graph itself
+//! - `cycles` the window of circular dependencies
 //! - `renderer` which OpenGL renderer to ask Mesa for
 //!
 //! The app holds the UI state (current scene, selection, history, view
@@ -12,6 +13,7 @@
 //! applies the intents its parts return.
 
 mod canvas;
+mod cycles;
 mod intent;
 pub mod renderer;
 mod shell;
@@ -27,6 +29,7 @@ use eframe::egui;
 use crate::scene::{ExportFormat, Request, Scene, SourceRef, ViewOptions, ViewRequest};
 use crate::{info, warn};
 use canvas::Canvas;
+use cycles::CyclesWindow;
 use intent::{Intent, Selection};
 use shell::Shell;
 
@@ -100,6 +103,7 @@ struct App {
     canvas: Canvas,
     shell: Shell,
     log_open: bool,
+    cycles: CyclesWindow,
     export: Exporter,
     notice: Option<(shell::Notice, Instant)>,
     question: Option<Question>,
@@ -121,6 +125,7 @@ impl App {
             canvas: Canvas::new(),
             shell: Shell::default(),
             log_open: false,
+            cycles: CyclesWindow::default(),
         }
     }
 
@@ -292,6 +297,7 @@ impl eframe::App for App {
                 &self.options,
                 !self.history.is_empty(),
                 &mut self.log_open,
+                &mut self.cycles,
                 notice,
             ));
         });
@@ -327,8 +333,18 @@ impl eframe::App for App {
                     self.open_source.is_some(),
                 ));
             });
+        intents.extend(self.cycles.show(&ctx, &scene));
+        let highlight = self
+            .cycles
+            .chosen(&scene)
+            .map(|cycle| cycles::highlight(&scene, cycle));
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            intents.extend(self.canvas.show(ui, &scene, self.selection.as_ref()));
+            intents.extend(self.canvas.show(
+                ui,
+                &scene,
+                self.selection.as_ref(),
+                highlight.as_ref(),
+            ));
         });
         for intent in intents {
             self.apply(intent, &ctx);

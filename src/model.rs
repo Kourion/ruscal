@@ -101,8 +101,47 @@ pub struct Program {
     /// Where project files include a library's header (C++) or import one
     /// of its modules (Python): one per file and library.
     pub library_includes: Vec<LibraryInclude>,
+    /// Where project files name other project files, other than by a
+    /// call: one per file, file named and kind, at its first place.
+    pub dependencies: Vec<Dependency>,
     pub diagnostics: Vec<Diagnostic>,
     pub stats: Stats,
+}
+
+/// How a project file names another one, other than by calling into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DependencyKind {
+    /// `#include "other.hpp"`.
+    Include,
+    /// `class Other;`: a type named without including its header.
+    ForwardDeclaration,
+    /// A Python import at module level, run as the module loads.
+    Import,
+    /// A Python import inside a function, run when the function is called.
+    DeferredImport,
+    /// A Python import under `if TYPE_CHECKING:`, run by type checkers only.
+    TypeCheckingImport,
+}
+
+impl DependencyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DependencyKind::Include => "include",
+            DependencyKind::ForwardDeclaration => "forward declaration",
+            DependencyKind::Import => "import",
+            DependencyKind::DeferredImport => "import inside a function",
+            DependencyKind::TypeCheckingImport => "TYPE_CHECKING import",
+        }
+    }
+}
+
+/// A project file (the file of `site`) names the project file `target`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    pub kind: DependencyKind,
+    pub site: Location,
+    /// Relative to the root, like `Location::file`.
+    pub target: String,
 }
 
 /// A library outside the project. Its own code is not analysed.
