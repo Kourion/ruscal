@@ -135,6 +135,10 @@ open in draw.io as editable diagrams.
   `/usr/lib/llvm-21/lib`.
 - Under WSL, if the window stays black on an older WSLg, set
   `LIBGL_ALWAYS_SOFTWARE=1`.
+- Where ruscal finds no GPU device, as in a dev container under WSL, it draws
+  the window in software, which keeps Mesa from printing libEGL and ZINK
+  warnings while it looks for one. Set `LIBGL_ALWAYS_SOFTWARE=0` to try the
+  GPU anyway.
 - ruscal uses the `compile_commands.json` in the root, in `build/` or in
   another build directory at the root, such as `build_sa/`. Pass
   `--compile-commands` to choose one. A database whose paths point elsewhere,
