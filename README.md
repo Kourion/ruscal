@@ -125,6 +125,8 @@ open in draw.io as editable diagrams.
 | `--export FILE` | save the `--open` view as `.svg` or `.png` and exit |
 | `--compile-commands FILE` | use this compilation database |
 | `--exclude DIR` | skip a directory, repeatable |
+| `--jobs N` | parse N C++ files at once, one per core by default |
+| `--no-shared-headers` | read the library headers again for every C++ file |
 | `--editor CMD` | open source locations with CMD, such as `"code -g {file}:{line}"` |
 
 `ruscal --help` lists every option.
@@ -133,6 +135,11 @@ open in draw.io as editable diagrams.
 
 - If ruscal cannot find libclang, set `LIBCLANG_PATH`, for example to
   `/usr/lib/llvm-21/lib`.
+- ruscal reads the library headers a project includes once, before its C++
+  files. A file that configures a library with a macro, in a header of its
+  own that it includes before the library's, then gets the library without
+  that macro, and calls into it can go missing. `--no-shared-headers` reads
+  the library headers again for every file, which is slower.
 - Under WSL, if the window stays black on an older WSLg, set
   `LIBGL_ALWAYS_SOFTWARE=1`.
 - Where ruscal finds no GPU device, as in a dev container under WSL, it draws

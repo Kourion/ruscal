@@ -55,6 +55,8 @@ fn main() {
         extra_args: args.extra_args.clone(),
         exclude: args.exclude.clone(),
         languages,
+        jobs: args.jobs,
+        shared_headers: !args.no_shared_headers,
     };
 
     if args.report || args.export.is_some() {

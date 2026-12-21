@@ -38,6 +38,8 @@ const DETAIL_NAMESPACES: &[&str] = &["detail", "details", "internal", "impl", "p
 const MAX_DIAGNOSTICS_PER_TU: usize = 20;
 
 pub struct Extractor<'c> {
+    /// The loaded libclang, for parser threads.
+    clang: Option<&'c Clang>,
     /// The libclang index, or why libclang could not be loaded.
     index: Result<Index<'c>, String>,
 }
@@ -56,13 +58,46 @@ pub fn with_extractor<R>(body: impl FnOnce(&mut Extractor<'_>) -> R) -> R {
     match Clang::new() {
         Ok(clang) => {
             let index = Index::new(&clang, false, false);
-            body(&mut Extractor { index: Ok(index) })
+            body(&mut Extractor {
+                clang: Some(&clang),
+                index: Ok(index),
+            })
         }
         Err(e) => body(&mut Extractor {
+            clang: None,
             index: Err(format!("cannot load libclang: {e}")),
         }),
     }
 }
+
+/// The loaded libclang, handed to parser threads.
+struct SharedClang<'c>(&'c Clang);
+
+// SAFETY: `Clang` is neither `Send` nor `Sync` because clang-sys keeps the
+// loaded library in a thread-local. Every parser thread installs that same
+// library with `clang_sys::set_library` before it calls libclang, and
+// creates its own `Index`; libclang supports one index per thread. The
+// threads end before `with_extractor` drops the `Clang`.
+unsafe impl Send for SharedClang<'_> {}
+
+impl<'c> SharedClang<'c> {
+    fn get(&self) -> &'c Clang {
+        self.0
+    }
+}
+
+/// Stack size of a parser thread: the walk recurses into deep expressions.
+const PARSER_STACK: usize = 8 << 20;
+
+/// Extra arguments for every parse. Warnings are of no use here, and clang
+/// would print one to stderr for every warning flag only GCC knows. A
+/// header that is not found, or the 20th error, is fatal to clang: it then
+/// stops instantiating templates, and every later call that needs one
+/// (`start("x")` taking a `std::string`) goes unresolved. One missing
+/// library header easily causes twenty errors, so keep going after fatal
+/// errors and do not count errors at all. A shared header must be built
+/// with the same arguments, or clang rejects it.
+const PARSE_ARGS: &[&str] = &["-w", "-ferror-limit=0", "-Wno-fatal-errors"];
 
 impl Extractor<'_> {
     /// Whether C++ can be parsed; the reason when not.
@@ -70,11 +105,136 @@ impl Extractor<'_> {
         self.index.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
+    /// Runs `job` on every item, on up to `jobs` threads with an extractor
+    /// each, and returns the results in the order of `items`.
+    pub fn run_parallel<T: Sync, R: Send>(
+        &mut self,
+        items: &[T],
+        jobs: usize,
+        job: impl Fn(&mut Extractor<'_>, &T) -> R + Sync,
+    ) -> Vec<R> {
+        let threads = jobs.min(items.len());
+        let clang = match self.clang {
+            Some(clang) if threads > 1 && self.index.is_ok() => clang,
+            _ => return items.iter().map(|item| job(self, item)).collect(),
+        };
+        let library = clang_sys::get_library();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<Option<R>>> =
+            std::sync::Mutex::new(items.iter().map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for n in 0..threads {
+                let shared = SharedClang(clang);
+                let library = library.clone();
+                let (job, next, results) = (&job, &next, &results);
+                std::thread::Builder::new()
+                    .name(format!("parser {n}"))
+                    .stack_size(PARSER_STACK)
+                    .spawn_scoped(scope, move || {
+                        clang_sys::set_library(library);
+                        let clang = shared.get();
+                        let mut worker = Extractor {
+                            clang: Some(clang),
+                            index: Ok(Index::new(clang, false, false)),
+                        };
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(item) = items.get(i) else {
+                                break;
+                            };
+                            let result = job(&mut worker, item);
+                            results.lock().unwrap_or_else(|p| p.into_inner())[i] = Some(result);
+                        }
+                        drop(worker);
+                        clang_sys::set_library(None);
+                    })
+                    .expect("spawn a parser thread");
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner())
+            .into_iter()
+            .map(|r| r.expect("every item was parsed"))
+            .collect()
+    }
+
+    /// Precompiles `header` into `out` with `args`, skipping every function
+    /// body clang can do without: the declarations stay, so calls into the
+    /// header still resolve. Fails when the header has errors or reaches a
+    /// file of the project below `root`, which would lose its bodies.
+    pub fn precompile(
+        &mut self,
+        root: &Path,
+        header: &Path,
+        args: &[String],
+        out: &Path,
+    ) -> Result<(), String> {
+        let index = self.index.as_ref().map_err(Clone::clone)?;
+        let mut all = vec!["-x".to_string(), "c++-header".to_string()];
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            if arg == "-x" {
+                rest.next();
+            } else if !arg.starts_with("-x") {
+                all.push(arg.clone());
+            }
+        }
+        all.extend(PARSE_ARGS.iter().map(|a| a.to_string()));
+        let tu = index
+            .parser(header)
+            .arguments(&all)
+            .incomplete(true)
+            .skip_function_bodies(true)
+            .keep_going(true)
+            .detailed_preprocessing_record(true)
+            .parse()
+            .map_err(|err| format!("libclang could not parse ({err:?})"))?;
+        if let Some(error) = tu
+            .get_diagnostics()
+            .into_iter()
+            .find(|d| d.get_severity() >= Severity::Error)
+        {
+            return Err(error.get_text());
+        }
+        let mut project = HashMap::new();
+        for child in tu.get_entity().get_children() {
+            let file = if child.get_kind() == K::InclusionDirective {
+                child.get_file()
+            } else if child.is_in_system_header() {
+                None
+            } else {
+                child
+                    .get_location()
+                    .and_then(|at| at.get_file_location().file)
+            };
+            let Some(path) = file.map(|f| f.get_path()) else {
+                continue;
+            };
+            if *project
+                .entry(path.clone())
+                .or_insert_with(|| super::shared::in_project(root, &path))
+            {
+                return Err(format!("it reaches the project file {}", path.display()));
+            }
+        }
+        tu.save(out)
+            .map_err(|err| format!("could not save ({err:?})"))
+    }
+
     /// Parses one translation unit and returns its facts. `root` must be the
     /// canonical project root; only declarations below it are recorded.
     /// `libraries` are the names of the libraries the build files name,
     /// linked ones first; headers are named after them where they match.
-    pub fn extract(&mut self, root: &Path, spec: &TuSpec, libraries: &[String]) -> TuFacts {
+    /// `shared` is a header precompiled by [`Extractor::precompile`] with the
+    /// unit's arguments; the unit is parsed without it if clang rejects it.
+    pub fn extract(
+        &mut self,
+        root: &Path,
+        spec: &TuSpec,
+        libraries: &[String],
+        shared: Option<&Path>,
+    ) -> TuFacts {
         let started = Instant::now();
         let mut facts = TuFacts {
             main_file: spec.file.clone(),
@@ -87,26 +247,41 @@ impl Extractor<'_> {
                 return facts;
             }
         };
-        // Warnings are of no use here, and clang would print one to stderr
-        // for every warning flag only GCC knows.
         let mut args = spec.args.clone();
-        args.push("-w".to_string());
-        // A header that is not found, or the 20th error, is fatal to clang:
-        // it then stops instantiating templates, and every later call that
-        // needs one (`start("x")` taking a `std::string`) goes unresolved.
-        // One missing library header easily causes twenty errors, so keep
-        // going after fatal errors and do not count errors at all.
-        args.push("-ferror-limit=0".to_string());
-        args.push("-Wno-fatal-errors".to_string());
+        args.extend(PARSE_ARGS.iter().map(|a| a.to_string()));
         // The detailed record holds the `#include` directives that
         // `record_includes` reads.
-        let parsed = index
-            .parser(&spec.file)
-            .arguments(&args)
-            .skip_function_bodies(false)
-            .keep_going(true)
-            .detailed_preprocessing_record(true)
-            .parse();
+        let parse = |args: &[String]| {
+            index
+                .parser(&spec.file)
+                .arguments(args)
+                .skip_function_bodies(false)
+                .keep_going(true)
+                .detailed_preprocessing_record(true)
+                .parse()
+        };
+        let parsed = match shared {
+            Some(pch) => {
+                let mut with = args.clone();
+                with.push("-include-pch".to_string());
+                with.push(pch.display().to_string());
+                let refusal = match parse(&with) {
+                    Ok(tu) => match refusal_of_shared_header(&tu) {
+                        None => Ok(tu),
+                        Some(reason) => Err(reason),
+                    },
+                    Err(err) => Err(format!("{err:?}")),
+                };
+                refusal.or_else(|reason| {
+                    crate::debug!(
+                        "{}: clang refused the shared header ({reason}); parsing without it",
+                        spec.file.display()
+                    );
+                    parse(&args)
+                })
+            }
+            None => parse(&args),
+        };
         match parsed {
             Err(err) => {
                 facts.diagnostics.push((
@@ -143,6 +318,24 @@ impl Extractor<'_> {
         facts.parse_seconds = started.elapsed().as_secs_f64();
         facts
     }
+}
+
+/// Why clang refused the precompiled header, if it did: it was built from
+/// other arguments, or a header in it changed since.
+fn refusal_of_shared_header(tu: &clang::TranslationUnit<'_>) -> Option<String> {
+    tu.get_diagnostics().iter().find_map(|d| {
+        let text = d.get_text();
+        (d.get_severity() >= Severity::Error
+            && [
+                "precompiled header",
+                "precompiled file",
+                "PCH file",
+                "AST file",
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase)))
+        .then_some(text)
+    })
 }
 
 /// Where the code being walked runs.

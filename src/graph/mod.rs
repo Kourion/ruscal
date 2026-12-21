@@ -410,6 +410,8 @@ mod tests {
             extra_args: Vec::new(),
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         crate::analysis::analyze_once(&settings).expect("the sample analyses")
     }
@@ -1077,6 +1079,8 @@ mod tests {
             extra_args: vec!["-isystem".to_string(), deps.display().to_string()],
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         let program = crate::analysis::analyze_once(&settings).expect("analyses");
         let _ = std::fs::remove_dir_all(&base);
