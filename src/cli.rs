@@ -31,6 +31,17 @@ pub struct Args {
     #[arg(long, value_name = "DIR")]
     pub exclude: Vec<String>,
 
+    /// How many C++ files to parse at once (default: one per core).
+    #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
+    pub jobs: usize,
+
+    /// Read the library headers again for every C++ file, function bodies
+    /// included, instead of once with the bodies skipped. Slower; for a
+    /// project whose files configure a library header with macros that the
+    /// shared reading misses.
+    #[arg(long)]
+    pub no_shared_headers: bool,
+
     /// Language to analyse: cpp, rust or python (repeatable). C++ and Rust
     /// are analysed together, Python on its own. Needed by --report and
     /// --export for a directory with Python and C++ or Rust; the window asks.

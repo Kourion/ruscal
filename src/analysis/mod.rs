@@ -8,6 +8,7 @@
 //! - `cmake`     reads which libraries the CMake files find and link
 //! - `pyproject` reads which libraries a Python project declares
 //! - `extract`   parses one C++ translation unit with libclang into raw facts
+//! - `shared`    decides which library headers to read once for many units
 //! - `rust`      loads the Cargo workspace with rust-analyzer into raw facts
 //! - `python`    parses the Python sources with tree-sitter into raw facts
 //! - `facts`     the raw-fact vocabulary shared by the modules above/below
@@ -35,10 +36,11 @@ mod project;
 mod pyproject;
 mod python;
 mod rust;
+mod shared;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -60,6 +62,11 @@ pub struct Settings {
     pub exclude: Vec<String>,
     /// The languages to analyse; found in the project when empty.
     pub languages: Vec<Language>,
+    /// How many C++ files to parse at once; one per core when 0.
+    pub jobs: usize,
+    /// Whether to read the library headers once for all C++ files, with
+    /// their function bodies skipped ([`shared`]).
+    pub shared_headers: bool,
 }
 
 /// Whether a changed file can affect the analysis.
@@ -244,6 +251,8 @@ struct Session {
     libraries: Vec<BuildLibrary>,
     /// The parsed Python sources, and what the project declares.
     python: Option<(python::Workspace, pyproject::Declared)>,
+    /// The library headers read once for many C++ units.
+    shared: shared::Store,
     generation: u64,
 }
 
@@ -256,6 +265,7 @@ impl Session {
             rust: None,
             libraries: Vec::new(),
             python: None,
+            shared: shared::Store::new(),
             generation: 0,
         }
     }
@@ -326,7 +336,7 @@ impl Session {
             crate::warn!("{reason}; analysing only the Rust part");
             units.clear();
         }
-        let mut extractor = extractor.filter(|_| !units.is_empty());
+        let extractor = extractor.filter(|_| !units.is_empty());
         if let Some(db) = &project.database {
             info!("using compilation database {}", db.display());
         }
@@ -371,69 +381,69 @@ impl Session {
         }
         let known: Vec<String> = project.libraries.iter().map(|l| l.name.clone()).collect();
         let mut parsed = 0;
-        let mut headers: Option<Vec<PathBuf>> = None;
-        for spec in &units {
-            let stale = match (self.cache.get(&spec.file), changed) {
+        let stale: Vec<&TuSpec> = units
+            .iter()
+            .filter(|spec| match (self.cache.get(&spec.file), changed) {
                 (None, _) | (_, None) => true,
                 (Some((old_spec, facts)), Some(_)) => {
-                    old_spec != spec
+                    old_spec != *spec
                         || facts
                             .files
                             .iter()
                             .chain(&facts.included_files)
                             .any(|f| changed_files.contains(f))
                 }
+            })
+            .collect();
+        if let Some(extractor) = extractor
+            && !stale.is_empty()
+        {
+            let jobs = match s.jobs {
+                0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+                n => n,
             };
-            if !stale {
-                continue;
-            }
-            let Some(extractor) = extractor.as_deref_mut() else {
-                break;
+            let headers = OnceLock::new();
+            let project_headers = || {
+                headers
+                    .get_or_init(|| project::headers(&project.root, &s.exclude))
+                    .as_slice()
             };
-            let mut facts = extractor.extract(&project.root, spec, &known);
-            // Headers the compiler did not find, but the project has: parse
-            // again with their directories, a few rounds deep, since the
-            // headers found may include more.
-            let mut adjusted = spec.clone();
-            for _ in 0..3 {
-                let missing = missing_includes(&facts);
-                if missing.is_empty() {
-                    break;
-                }
-                let headers =
-                    headers.get_or_insert_with(|| project::headers(&project.root, &s.exclude));
-                let mut added = Vec::new();
-                for include in missing {
-                    if let Some(dir) =
-                        project::include_dir_for(&project.root, headers, &include, &spec.file)
-                    {
-                        let flag = format!("-I{}", dir.display());
-                        if !adjusted.args.contains(&flag) {
-                            added.push(include);
-                            adjusted.args.push(flag);
-                        }
-                    }
-                }
-                if added.is_empty() {
-                    break;
-                }
+            let shared = if s.shared_headers {
+                prepare_shared(
+                    &mut self.shared,
+                    extractor,
+                    &project.root,
+                    &units,
+                    &stale,
+                    project_headers(),
+                    jobs,
+                )
+            } else {
+                vec![None; stale.len()]
+            };
+            let work: Vec<(&TuSpec, Option<PathBuf>)> = stale.iter().copied().zip(shared).collect();
+            let results = extractor.run_parallel(&work, jobs, |extractor, (spec, shared)| {
+                extract_unit(
+                    extractor,
+                    &project.root,
+                    spec,
+                    &known,
+                    shared.as_deref(),
+                    &project_headers,
+                )
+            });
+            for (spec, facts) in stale.into_iter().zip(results) {
                 crate::debug!(
-                    "{}: found {} in the project; parsing again",
+                    "{}: {} functions, {} calls, {} flows in {:.2}s",
                     spec.file.display(),
-                    added.join(", ")
+                    facts.functions.len(),
+                    facts.calls.len(),
+                    facts.flows.len(),
+                    facts.parse_seconds
                 );
-                facts = extractor.extract(&project.root, &adjusted, &known);
+                self.cache.insert(spec.file.clone(), (spec.clone(), facts));
+                parsed += 1;
             }
-            crate::debug!(
-                "{}: {} functions, {} calls, {} flows in {:.2}s",
-                spec.file.display(),
-                facts.functions.len(),
-                facts.calls.len(),
-                facts.flows.len(),
-                facts.parse_seconds
-            );
-            self.cache.insert(spec.file.clone(), (spec.clone(), facts));
-            parsed += 1;
         }
 
         let rust_stale = match (&self.rust, changed) {
@@ -577,6 +587,104 @@ impl Session {
 }
 
 /// Headers named in "'x/y.hpp' file not found" diagnostics.
+/// Parses one unit, then again with the project directories of the headers
+/// clang did not find, a few rounds deep, since the headers found may
+/// include more.
+fn extract_unit<'h>(
+    extractor: &mut Extractor<'_>,
+    root: &Path,
+    spec: &TuSpec,
+    libraries: &[String],
+    shared: Option<&Path>,
+    project_headers: &dyn Fn() -> &'h [PathBuf],
+) -> TuFacts {
+    let mut facts = extractor.extract(root, spec, libraries, shared);
+    let mut adjusted = spec.clone();
+    for _ in 0..3 {
+        let missing = missing_includes(&facts);
+        if missing.is_empty() {
+            break;
+        }
+        let headers = project_headers();
+        let mut added = Vec::new();
+        for include in missing {
+            if let Some(dir) = project::include_dir_for(root, headers, &include, &spec.file) {
+                let flag = format!("-I{}", dir.display());
+                if !adjusted.args.contains(&flag) {
+                    added.push(include);
+                    adjusted.args.push(flag);
+                }
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        crate::debug!(
+            "{}: found {} in the project; parsing again",
+            spec.file.display(),
+            added.join(", ")
+        );
+        facts = extractor.extract(root, &adjusted, libraries, shared);
+    }
+    facts
+}
+
+/// The shared header for each of the `stale` units, built where none fits
+/// yet for a group of them.
+fn prepare_shared(
+    store: &mut shared::Store,
+    extractor: &mut Extractor<'_>,
+    root: &Path,
+    units: &[TuSpec],
+    stale: &[&TuSpec],
+    project_headers: &[PathBuf],
+    jobs: usize,
+) -> Vec<Option<PathBuf>> {
+    let groups = shared::groups(root, stale);
+    let files: Vec<PathBuf> = units
+        .iter()
+        .map(|u| u.file.clone())
+        .chain(project_headers.iter().map(|h| root.join(h)))
+        .collect();
+    let headers = shared::library_headers(&files, project_headers);
+    if headers.is_empty() {
+        return vec![None; stale.len()];
+    }
+    let jobs_to_build: Vec<shared::Job> = groups
+        .iter()
+        .filter(|g| g.units.len() >= shared::MIN_UNITS)
+        .filter_map(|g| store.job(&g.args, &headers))
+        .collect();
+    if !jobs_to_build.is_empty() {
+        let started = Instant::now();
+        let built = extractor.run_parallel(&jobs_to_build, jobs, |extractor, job| {
+            shared::build(job, &mut |source, args, output| {
+                extractor.precompile(root, source, args, output)
+            })
+        });
+        let kept: Vec<usize> = built.iter().flatten().map(Vec::len).collect();
+        info!(
+            "read {} library headers once for {} of {} argument sets in {:.2}s",
+            kept.iter().max().copied().unwrap_or(0),
+            kept.len(),
+            jobs_to_build.len(),
+            started.elapsed().as_secs_f64()
+        );
+        for (job, kept) in jobs_to_build.into_iter().zip(built) {
+            store.finish(job, kept.is_some());
+        }
+    }
+    let mut out = vec![None; stale.len()];
+    for group in &groups {
+        if let Some(pch) = store.get(&group.args) {
+            for &unit in &group.units {
+                out[unit] = Some(pch.to_path_buf());
+            }
+        }
+    }
+    out
+}
+
 fn missing_includes(facts: &TuFacts) -> Vec<String> {
     let mut out: Vec<String> = facts
         .diagnostics
@@ -621,6 +729,8 @@ mod tests {
             extra_args: Vec::new(),
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let mut sites = BTreeMap::new();
@@ -708,6 +818,8 @@ int main() {
             extra_args: vec!["-std=c++20".to_string()],
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -773,6 +885,8 @@ int run(int argc) {
             extra_args: Vec::new(),
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -813,6 +927,8 @@ int run(int argc) {
             extra_args: args,
             exclude: vec!["stub".to_string()],
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         let program = analyze_once(&settings).expect("the project analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -1405,6 +1521,8 @@ int main() {
             extra_args: Vec::new(),
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         let program = analyze_once(&settings).expect("the C++ sample analyses");
         let sites: BTreeMap<&str, BTreeSet<&str>> = program
@@ -1533,6 +1651,8 @@ int main() {
             extra_args: Vec::new(),
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         analyze_once(&settings).expect("the Python sample analyses")
     }
@@ -1868,6 +1988,8 @@ def after():
             extra_args: Vec::new(),
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
         };
         assert_eq!(detect(&settings), vec![Language::Rust, Language::Python]);
         assert_eq!(

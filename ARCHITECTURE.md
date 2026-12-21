@@ -12,7 +12,8 @@ ruscal runs four threads:
 2. The analysis thread owns libclang, rust-analyzer and the Python parser.
    It waits for the languages to analyse, which the window asks for when a
    folder holds a Python project next to a C++ or Rust one, then turns each
-   batch into a `model::Program`.
+   batch into a `model::Program`. It parses C++ files on parser threads, one
+   per core, each with a libclang index of its own.
 3. The graph thread turns the latest program and the latest request into a
    laid-out `scene::Scene`.
 4. The window runs on the main thread. It draws scenes and sends requests,
@@ -47,7 +48,8 @@ sequence.
   C++ files with their compiler flags, the Cargo manifest and the Python
   files. `cmake` reads which libraries the CMake files find and link, and
   `pyproject` the libraries a Python project declares. `extract` turns C++
-  into facts and is the only user of libclang. `rust` turns Rust into facts
+  into facts and is the only user of libclang. `shared` picks the library
+  headers that clang reads once for many files. `rust` turns Rust into facts
   and is the only user of rust-analyzer. `python/` turns Python into facts,
   in steps its `mod.rs` lists, and is the only user of tree-sitter. `link`
   merges the facts and calls `points_to`, a solver over integers that knows
@@ -105,6 +107,30 @@ root, and with `-isystem` for each `vcpkg_installed/<triplet>/include` (or
 first, as vcpkg's CMake toolchain would pass them. Every parse adds `-w`,
 because clang would print a warning for each warning flag that only GCC
 knows.
+
+Most of a file's parse goes to the library headers it includes, the
+standard library's first, and the files include much the same ones. ruscal
+needs only their declarations: a call into a library is a library call, and
+a function value handed to one is tracked where it is handed over. So it
+reads those headers once into a precompiled header, in which clang skips
+every function body it can do without. It keeps the bodies of `constexpr`
+functions and of functions whose return type it deduces. Each file is then
+parsed on top of that header, several times faster.
+
+- The precompiled header holds every header that a project file includes
+  with `<…>`, except those the project has a header of that name for, and
+  those a file includes after defining or undefining a macro, which may
+  configure them.
+- Files whose arguments differ only in project include directories share
+  one. Those directories are left out of its arguments, so no project file
+  can end up in it, and ruscal checks that none did.
+- Headers that do not precompile together are left out, found by halving
+  the list.
+- A file that forces an include of its own (`-include`) is parsed without
+  it, and so is a file for which clang refuses it.
+- `--no-shared-headers` turns this off.
+
+ruscal parses one C++ file per core at once; `--jobs` sets the number.
 
 When clang reports an `#include` it cannot find, and a project directory
 holds that path, ruscal parses the file again with `-I` for that directory,
