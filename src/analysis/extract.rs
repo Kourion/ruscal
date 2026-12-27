@@ -394,6 +394,8 @@ struct Walker<'f> {
     known_libraries: Vec<String>,
     library_names: HashMap<PathBuf, String>,
     library_seen: HashSet<(String, String, String)>,
+    /// Keys of the functions this unit declares in project files.
+    declared: HashSet<String>,
     facts: &'f mut TuFacts,
     files: BTreeSet<String>,
     path_cache: HashMap<PathBuf, Option<String>>,
@@ -639,6 +641,7 @@ impl<'f> Walker<'f> {
             known_libraries: libraries.to_vec(),
             library_names: HashMap::new(),
             library_seen: HashSet::new(),
+            declared: HashSet::new(),
             facts,
             files: BTreeSet::new(),
             path_cache: HashMap::new(),
@@ -703,7 +706,7 @@ impl<'f> Walker<'f> {
     }
 
     fn in_project(&mut self, e: &Entity<'_>) -> bool {
-        !e.is_in_system_header() && self.loc_of(e).is_some()
+        !e.is_in_system_header() && self.loc_of(e).is_some() && !is_builtin(*e)
     }
 
     // ----- traversal -------------------------------------------------------
@@ -848,6 +851,7 @@ impl<'f> Walker<'f> {
         let Some(fact) = self.function_fact(e, &key, ctx.function.clone()) else {
             return;
         };
+        self.declared.insert(key.clone());
         self.facts.functions.push(fact);
         if matches!(e.get_kind(), K::Method | K::Destructor) {
             for overridden in e.get_overridden_methods().unwrap_or_default() {
@@ -954,7 +958,9 @@ impl<'f> Walker<'f> {
             signature: e.get_display_name().unwrap_or_else(|| name.clone()),
             name,
             kind,
-            is_definition: e.is_definition(),
+            // `= default` defines a function, though clang writes out its
+            // body only where the function is used.
+            is_definition: e.is_definition() || e.is_defaulted(),
             in_interface: is_header(Path::new(&loc.file)),
             loc,
             external_linkage: matches!(e.get_linkage(), Some(Linkage::External)),
@@ -1709,7 +1715,15 @@ impl<'f> Walker<'f> {
         else {
             return;
         };
-        let library = self.library_of(header);
+        let builtin = is_builtin(target);
+        let library = if builtin && self.loc_of(&target).is_some() {
+            // The compiler's own functions, such as `__builtin_va_start`
+            // behind `va_start`, come with the standard library, wherever
+            // they were first used.
+            "std".to_string()
+        } else {
+            self.library_of(header)
+        };
         let name = target.get_name().unwrap_or_default();
         let all_scopes = scope_names(target);
         let scope = all_scopes.first().cloned();
@@ -1724,7 +1738,12 @@ impl<'f> Walker<'f> {
         // A project header included as a system header (`-isystem`) makes
         // its functions look like a library's; the link step turns calls to
         // them back into project calls, so each call counts, overloads too.
-        let in_project_file = self.loc_of(&target).is_some();
+        // So does a library function the project declares again, as doctest
+        // declares `std::operator<<`: which declaration clang hands over
+        // depends on which came first.
+        let every_site = !builtin
+            && (self.loc_of(&target).is_some()
+                || function_key(target).is_some_and(|key| self.declared.contains(&key)));
         let fact = LibraryCallFact {
             caller: caller.to_string(),
             library,
@@ -1733,7 +1752,7 @@ impl<'f> Walker<'f> {
             scope,
             key: function_key(target),
         };
-        if in_project_file
+        if every_site
             || self.library_seen.insert((
                 fact.caller.clone(),
                 fact.library.clone(),
@@ -2303,6 +2322,33 @@ fn is_arithmetic(kind: TypeKind) -> bool {
             | TypeKind::LongDouble
             | TypeKind::Enum
     )
+}
+
+/// A function the compiler declares itself where it is first used, such as
+/// `__builtin_va_start`. Where that use is depends on which bodies were
+/// parsed, so the declaration may land in a project file. No source text
+/// declares it: it has no parameters or return type of its own, and the
+/// `extern "C"` block clang puts it in sits exactly where it does.
+fn is_builtin(function: Entity<'_>) -> bool {
+    if function.get_kind() != K::FunctionDecl {
+        return false;
+    }
+    let Some(parent) = function.get_semantic_parent() else {
+        return false;
+    };
+    if !matches!(parent.get_kind(), K::LinkageSpec | K::TranslationUnit)
+        || !function.get_children().is_empty()
+    {
+        return false;
+    }
+    let range = function.get_range();
+    match parent.get_kind() {
+        K::LinkageSpec => {
+            parent.get_location() == function.get_location() && parent.get_range() == range
+        }
+        K::TranslationUnit => range.is_some_and(|r| Some(r.get_start()) == function.get_location()),
+        _ => false,
+    }
 }
 
 /// Members the compiler declares implicitly (e.g. a default constructor)
