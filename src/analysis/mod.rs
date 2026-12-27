@@ -75,6 +75,16 @@ pub struct Settings {
     pub exclude_functions: Vec<String>,
 }
 
+impl Settings {
+    /// How many threads parse at once: `jobs`, or one per core.
+    fn threads(&self) -> usize {
+        match self.jobs {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        }
+    }
+}
+
 /// Whether a changed file can affect the analysis.
 pub fn is_relevant_file(path: &Path) -> bool {
     project::is_relevant(path)
@@ -161,7 +171,12 @@ fn with_languages<R>(
 pub fn analyze_once(settings: &Settings) -> Result<Program, String> {
     let languages = resolve_languages(settings)?;
     with_languages(&languages, |extractor| {
-        Session::new(settings.clone(), languages.clone()).refresh(extractor, None)
+        let mut session = Session::new(settings.clone(), languages.clone());
+        let program = session.refresh(extractor, None);
+        // Freeing a loaded Rust workspace takes up to a second; the caller
+        // need not wait for it.
+        std::thread::spawn(move || drop(session));
+        program
     })
 }
 
@@ -433,10 +448,7 @@ impl Session {
         if let Some(extractor) = extractor
             && !stale.is_empty()
         {
-            let jobs = match s.jobs {
-                0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-                n => n,
-            };
+            let jobs = s.threads();
             let headers = OnceLock::new();
             let project_headers = || {
                 headers
@@ -497,10 +509,10 @@ impl Session {
                         Ok(w)
                     } else {
                         drop(w);
-                        rust::Workspace::load(&project.root)
+                        rust::Workspace::load(&project.root, s.threads())
                     }
                 }
-                _ => rust::Workspace::load(&project.root),
+                _ => rust::Workspace::load(&project.root, s.threads()),
             };
             let facts = match &mut workspace {
                 Ok(w) => w.facts(),
@@ -554,6 +566,7 @@ impl Session {
     /// Re-analyses a Python project: the sources that changed are parsed
     /// again, the dependency files read again when one of them changed.
     fn refresh_python(&mut self, changed: Option<&BTreeSet<PathBuf>>) -> Result<Program, String> {
+        let threads = self.settings.threads();
         let started = Instant::now();
         let root = self.settings.root.canonicalize().map_err(|e| {
             format!(
@@ -592,7 +605,7 @@ impl Session {
             }
         };
         let declared = &*declared;
-        let parsed = workspace.refresh(&files);
+        let parsed = workspace.refresh(&files, threads);
         let facts = workspace.facts(declared);
         info!(
             "Python: {} files ({parsed} parsed), {} functions, {} calls ({} unresolved), {} flows in {:.2}s",

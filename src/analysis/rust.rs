@@ -78,10 +78,12 @@ pub struct Workspace {
     db: RootDatabase,
     vfs: Vfs,
     root: PathBuf,
+    /// Whether the x86 intrinsics were left out ([`leave_out_intrinsics`]).
+    intrinsics_left_out: bool,
 }
 
 impl Workspace {
-    pub fn load(root: &Path) -> Result<Self, String> {
+    pub fn load(root: &Path, threads: usize) -> Result<Self, String> {
         let cargo = CargoConfig {
             sysroot: Some(RustLibSource::Discover),
             set_test: false,
@@ -96,10 +98,14 @@ impl Workspace {
         };
         let (db, vfs, _) = load_workspace_at(root, &cargo, &load, &|_| {})
             .map_err(|e| format!("cannot load the Cargo workspace: {e:#}"))?;
+        let mut db = db;
+        let intrinsics_left_out = leave_out_intrinsics(&mut db, &vfs, root);
+        prime(&db, &vfs, root, threads);
         Ok(Workspace {
             db,
             vfs,
             root: root.to_path_buf(),
+            intrinsics_left_out,
         })
     }
 
@@ -117,10 +123,17 @@ impl Workspace {
             }
             let absolute = path.canonicalize().unwrap_or_else(|_| path.clone());
             let vfs_path = VfsPath::from(AbsPathBuf::assert_utf8(absolute));
+            let text = std::fs::read_to_string(path).ok();
+            // A file that now names intrinsics needs them back.
+            if self.intrinsics_left_out
+                && text
+                    .as_ref()
+                    .is_some_and(|t| INTRINSIC_WORDS.iter().any(|w| t.contains(w)))
+            {
+                return false;
+            }
             match self.vfs.file_id(&vfs_path) {
-                Some((file_id, _)) => {
-                    change.change_file(file_id, std::fs::read_to_string(path).ok())
-                }
+                Some((file_id, _)) => change.change_file(file_id, text),
                 None if path.exists() => return false,
                 None => {}
             }
@@ -145,6 +158,125 @@ impl Workspace {
         facts.parse_seconds = started.elapsed().as_secs_f64();
         facts
     }
+}
+
+/// Where `core` keeps the x86 SIMD intrinsics: 185,000 lines, more than
+/// `core` itself, that rust-analyzer resolves before any crate that depends
+/// on `core`.
+const INTRINSICS: &str = "/stdarch/crates/core_arch/src/x86";
+
+/// Words a file uses when it calls or names SIMD intrinsics.
+const INTRINSIC_WORDS: &[&str] = &["arch::", "simd", "_mm", "__m"];
+
+/// Empties the files of the x86 intrinsics when no workspace file names them.
+/// Nothing else in the standard library uses them in a way the walk reads, so
+/// the facts stay the same, and resolving `core` takes about half as long.
+fn leave_out_intrinsics(db: &mut RootDatabase, vfs: &Vfs, root: &Path) -> bool {
+    let mut intrinsics = Vec::new();
+    for (file_id, path) in vfs.iter() {
+        let Some(path) = path.as_path() else { continue };
+        let path = path.as_str();
+        if path.contains(INTRINSICS) {
+            intrinsics.push(file_id);
+        } else if Path::new(path).starts_with(root)
+            && path.ends_with(".rs")
+            && std::fs::read_to_string(path)
+                .is_ok_and(|text| INTRINSIC_WORDS.iter().any(|w| text.contains(w)))
+        {
+            return false;
+        }
+    }
+    let mut change = ChangeWithProcMacros::default();
+    for file_id in intrinsics {
+        change.change_file(file_id, Some(String::new()));
+    }
+    db.apply_change(change);
+    true
+}
+
+/// Computes ahead, on every core, what the walk would otherwise compute on
+/// one thread as it goes: the name resolution of the workspace's crates and
+/// of everything they depend on, then the types in the workspace's function
+/// bodies. rust-analyzer keeps the results, and they are the same whichever
+/// thread computed them, so the walk only finds more of them ready.
+fn prime(db: &RootDatabase, vfs: &Vfs, root: &Path, threads: usize) {
+    if threads < 2 {
+        return;
+    }
+    let started = Instant::now();
+    let local: Vec<Crate> = Crate::all(db)
+        .into_iter()
+        .filter(|k| k.origin(db).is_local())
+        .collect();
+    // The workspace's crates and what they depend on, transitively: the
+    // crates whose names the walk needs resolved.
+    let mut scope = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = local.clone();
+    while let Some(krate) = stack.pop() {
+        if seen.insert(krate) {
+            scope.push(krate);
+            stack.extend(krate.dependencies(db).into_iter().map(|d| d.krate));
+        }
+    }
+    let scope: Vec<_> = scope.iter().map(|&k| k.into()).collect();
+    ra_ap_ide_db::prime_caches::parallel_prime_caches(db, &scope, threads, &|_| {});
+    let resolved = started.elapsed().as_secs_f64();
+    infer_bodies(db, vfs, root, &local, threads);
+    crate::debug!(
+        "Rust workspace primed on {threads} threads: names in {resolved:.2}s, types in {:.2}s",
+        started.elapsed().as_secs_f64() - resolved
+    );
+}
+
+/// Infers the types in every function body of the workspace's own files, on
+/// `threads` threads.
+fn infer_bodies(db: &RootDatabase, vfs: &Vfs, root: &Path, local: &[Crate], threads: usize) {
+    let files: Vec<FileId> = vfs
+        .iter()
+        .filter(|(_, path)| {
+            path.as_path().is_some_and(|path| {
+                let path = Path::new(path.as_str());
+                path.extension().is_some_and(|e| e == "rs")
+                    && path
+                        .strip_prefix(root)
+                        .is_ok_and(|relative| !in_build_directory(root, relative))
+            })
+        })
+        .map(|(file_id, _)| file_id)
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(files.len()) {
+            let db = db.clone();
+            let (files, next) = (&files, &next);
+            scope.spawn(move || {
+                ra_ap_hir::attach_db(&db, || {
+                    let sema = Semantics::new(&db);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&file_id) = files.get(i) else { break };
+                        let Some(module) = sema.file_to_module_def(file_id) else {
+                            continue;
+                        };
+                        if !local.contains(&module.krate(&db)) {
+                            continue;
+                        }
+                        let source = sema.parse(sema.attach_first_edition(file_id));
+                        for node in source.syntax().descendants() {
+                            let Some(function) = ast::Fn::cast(node) else {
+                                continue;
+                            };
+                            if let Some(def) = sema.to_fn_def(&function) {
+                                // Asking for the first type infers the body.
+                                let _ = DefWithBody::from(def).expression_types(&db).next();
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    });
 }
 
 struct FileInfo {

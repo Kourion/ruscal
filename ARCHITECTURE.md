@@ -209,14 +209,23 @@ build scripts. Files below a directory named `target` are skipped only when
 that directory is a Cargo build directory, so a module may be called
 `target`.
 
+Before the walk, rust-analyzer resolves the names of the workspace's crates
+and of everything they depend on, then infers the types in the workspace's
+function bodies, on `--jobs` threads. The walk then finds those results
+ready; they are the same whichever thread computed them. When no workspace
+file names SIMD intrinsics (`arch::`, `simd`, `_mm`, `__m`), the x86
+intrinsics in `core` are left out: they are 185,000 lines, more than the rest
+of `core`, which every other crate waits for. A file edited to name them
+brings them back.
+
 The workspace stays loaded between runs. The first analysis of ruscal's own
-code takes about 15 seconds, and later edits take 0.5 to 2 seconds.
+code takes about 6 seconds on 4 cores, and later edits take 0.5 to 2 seconds.
 
 ![Function values in the Rust sample](docs/rust-pointers.png)
 
 ## Python analysis
 
-tree-sitter parses every `.py` file outside virtual environments and package
+tree-sitter parses every `.py` file, on `--jobs` threads, outside virtual environments and package
 directories; after a change only the changed files are parsed again. A
 package, a folder with an `__init__.py`, is a module named after its import
 name (`src/pantry/kitchen` is `pantry/kitchen`), and its `__init__.py`

@@ -62,9 +62,10 @@ mod walk;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{LanguageError, Node, Parser, Tree};
 
 use super::facts::{
     Access, CallFact, Callee, FlowFact, FnFact, FnKind, IndirectKind, LibraryCallFact,
@@ -103,7 +104,7 @@ impl Workspace {
     /// Takes in `files` (absolute paths below the root): parses those that
     /// are new or changed and forgets those no longer listed. Returns how
     /// many were parsed.
-    pub fn refresh(&mut self, files: &[PathBuf]) -> usize {
+    pub fn refresh(&mut self, files: &[PathBuf], threads: usize) -> usize {
         let started = Instant::now();
         let mut listed = BTreeSet::new();
         let mut changed = Vec::new();
@@ -126,14 +127,16 @@ impl Workspace {
             }
         }
         self.files.retain(|relative, _| listed.contains(relative));
-        let mut parser = Parser::new();
-        if let Err(e) = parser.set_language(&tree_sitter_python::LANGUAGE.into()) {
-            crate::warn!("cannot load the Python grammar: {e}");
-            return 0;
-        }
+        let parsed = match parse_all(&changed, threads) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                crate::warn!("cannot load the Python grammar: {e}");
+                return 0;
+            }
+        };
         let mut count = 0;
-        for (relative, text) in changed {
-            if let Some(tree) = parser.parse(&text, None) {
+        for ((relative, text), tree) in changed.into_iter().zip(parsed) {
+            if let Some(tree) = tree {
                 self.files.insert(relative, Source { text, tree });
                 count += 1;
             }
@@ -159,6 +162,45 @@ impl Workspace {
         facts.parse_seconds = self.parse_seconds + started.elapsed().as_secs_f64();
         facts
     }
+}
+
+/// Parses the sources on up to `threads` threads; the trees come back in order.
+fn parse_all(
+    sources: &[(String, String)],
+    threads: usize,
+) -> Result<Vec<Option<Tree>>, LanguageError> {
+    let threads = threads.clamp(1, sources.len().max(1));
+    let next = AtomicUsize::new(0);
+    let mut trees: Vec<Option<Tree>> = (0..sources.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || {
+                    let mut parser = Parser::new();
+                    parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((_, text)) = sources.get(i) else {
+                            break;
+                        };
+                        done.push((i, parser.parse(text, None)));
+                    }
+                    Ok(done)
+                })
+            })
+            .collect();
+        for worker in workers {
+            let done = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            for (i, tree) in done {
+                trees[i] = tree;
+            }
+        }
+        Ok(trees)
+    })
 }
 
 type FileId = usize;

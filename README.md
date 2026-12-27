@@ -166,7 +166,7 @@ open in draw.io as editable diagrams.
 | `--export FILE` | save the `--open` view as `.svg` or `.png` and exit |
 | `--compile-commands FILE` | use this compilation database |
 | `--exclude DIR` | skip a directory, repeatable |
-| `--jobs N` | parse N C++ files at once, one per core by default |
+| `--jobs N` | use N threads to parse C++ files, resolve Rust and parse Python, one per core by default |
 | `--no-shared-headers` | read the library headers again for every C++ file |
 | `--exclude-function NAME` | leave out functions by name or qualified name, `*` as a wildcard, repeatable |
 | `--hide-unconnected` | start with functions without arrows hidden in module views |
