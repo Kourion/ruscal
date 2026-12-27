@@ -31,6 +31,14 @@ pub struct Args {
     #[arg(long, value_name = "DIR")]
     pub exclude: Vec<String>,
 
+    /// Leave a function out of every view and of --report, with the
+    /// lambdas written inside it and the calls to and from it (repeatable).
+    /// NAME is the short name or the qualified name; * stands for any run of
+    /// characters, e.g. --exclude-function to_json --exclude-function
+    /// from_json, or --exclude-function "app::detail::*".
+    #[arg(long = "exclude-function", value_name = "NAME")]
+    pub exclude_functions: Vec<String>,
+
     /// Language to analyse: cpp, rust or python (repeatable). C++ and Rust
     /// are analysed together, Python on its own. Needed by --report and
     /// --export for a directory with Python and C++ or Rust; the window asks.
@@ -55,6 +63,12 @@ pub struct Args {
     /// or the sidebar, e.g. --utility logging --utility util/text.
     #[arg(long, value_name = "MODULE")]
     pub utility: Vec<String>,
+
+    /// Start with the functions that have no arrow to or from them hidden in
+    /// a module's view, as the window's Hide unconnected button does. Also
+    /// applies to --export.
+    #[arg(long)]
+    pub hide_unconnected: bool,
 
     /// Which libraries appear as tags on their callers (and in the corner):
     /// none, added (CMake packages, include directories, Rust crates, Python

@@ -51,7 +51,8 @@ sequence.
   and is the only user of rust-analyzer. `python/` turns Python into facts,
   in steps its `mod.rs` lists, and is the only user of tree-sitter. `link`
   merges the facts and calls `points_to`, a solver over integers that knows
-  no language. `facts` is the vocabulary between them.
+  no language. `facts` is the vocabulary between them. `exclude` leaves
+  the functions `--exclude-function` names out of the linked program.
 - `graph/`: `views` decides what a view shows. `layout` places boxes and routes
   edges. `labels` places the call counts. `mod.rs` runs the loop and places the
   tags and the corner panels.
@@ -348,6 +349,24 @@ A module view lists in its panel the libraries that the module's files
 include. A change to a CMake file analyses again, and when the library names
 change every translation unit is parsed again, because headers are named
 after them.
+
+## Leaving functions out
+
+`--exclude-function` works on the program, after linking and solving, so
+function values still flow through an excluded function while the solver
+runs. `analysis/exclude` then removes every function whose short or
+qualified name matches a pattern (`*` for any run of characters), and the
+lambdas written inside it. Their calls, library calls, indirect call sites
+and flows go with them. Their slots stay, so slot ids stay valid, but hold
+nothing. The rest is renumbered. Because the program itself changes,
+`--report`, every view and every export agree.
+
+Hide unconnected is a view option instead. `views` works out which of a
+module's functions the view would draw an arrow to or from, with the rules
+that draw the arrows, and leaves the others out before it makes any box.
+Tags, which stand for arrows to utility modules and libraries, do not count,
+and neither does a call to itself. A focused function always stays. The
+scene counts what was left out, for the button.
 
 ## Layout
 

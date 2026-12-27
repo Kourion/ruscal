@@ -23,4 +23,6 @@ pub enum Intent {
     /// Treat this module as a utility (tags instead of arrows), or stop.
     ToggleUtility(String),
     SetLibraries(LibraryTags),
+    /// Show or hide the functions with no arrow in a module's view.
+    ToggleUnconnected,
 }
