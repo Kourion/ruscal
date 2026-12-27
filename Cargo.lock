@@ -3283,6 +3283,7 @@ name = "ruscal"
 version = "0.1.0"
 dependencies = [
  "clang",
+ "clang-sys",
  "clap",
  "crossbeam-channel",
  "eframe",

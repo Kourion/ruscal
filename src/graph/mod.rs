@@ -413,6 +413,8 @@ mod tests {
             extra_args: Vec::new(),
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
             exclude_functions: Vec::new(),
         };
         crate::analysis::analyze_once(&settings).expect("the sample analyses")
@@ -1086,6 +1088,8 @@ mod tests {
             extra_args: vec!["-isystem".to_string(), deps.display().to_string()],
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
             exclude_functions: Vec::new(),
         };
         let program = crate::analysis::analyze_once(&settings).expect("analyses");
@@ -1308,6 +1312,8 @@ mod tests {
             extra_args: vec!["-isystem".to_string(), deps.display().to_string()],
             exclude: Vec::new(),
             languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
             exclude_functions: exclude_functions.iter().map(|s| s.to_string()).collect(),
         };
         let program = crate::analysis::analyze_once(&settings).expect("analyses");

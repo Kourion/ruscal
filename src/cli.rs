@@ -31,6 +31,17 @@ pub struct Args {
     #[arg(long, value_name = "DIR")]
     pub exclude: Vec<String>,
 
+    /// How many C++ files to parse at once (default: one per core).
+    #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
+    pub jobs: usize,
+
+    /// Read the library headers again for every C++ file, function bodies
+    /// included, instead of once with the bodies skipped. Slower; for a
+    /// project whose files configure a library header with macros that the
+    /// shared reading misses.
+    #[arg(long)]
+    pub no_shared_headers: bool,
+
     /// Leave a function out of every view and of --report, with the
     /// lambdas written inside it and the calls to and from it (repeatable).
     /// NAME is the short name or the qualified name; * stands for any run of
