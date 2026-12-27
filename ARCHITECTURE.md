@@ -53,7 +53,8 @@ sequence.
   and is the only user of rust-analyzer. `python/` turns Python into facts,
   in steps its `mod.rs` lists, and is the only user of tree-sitter. `link`
   merges the facts and calls `points_to`, a solver over integers that knows
-  no language. `facts` is the vocabulary between them.
+  no language. `facts` is the vocabulary between them. `exclude` leaves
+  the functions `--exclude-function` names out of the linked program.
 - `graph/`: `views` decides what a view shows. `layout` places boxes and routes
   edges. `labels` places the call counts. `mod.rs` runs the loop and places the
   tags and the corner panels.
@@ -358,6 +359,24 @@ include. A change to a CMake file analyses again, and when the library names
 change every translation unit is parsed again, because headers are named
 after them.
 
+## Leaving functions out
+
+`--exclude-function` works on the program, after linking and solving, so
+function values still flow through an excluded function while the solver
+runs. `analysis/exclude` then removes every function whose short or
+qualified name matches a pattern (`*` for any run of characters), and the
+lambdas written inside it. Their calls, library calls, indirect call sites
+and flows go with them. Their slots stay, so slot ids stay valid, but hold
+nothing. The rest is renumbered. Because the program itself changes,
+`--report`, every view and every export agree.
+
+Hide unconnected is a view option instead. `views` works out which of a
+module's functions the view would draw an arrow to or from, with the rules
+that draw the arrows, and leaves the others out before it makes any box.
+Tags, which stand for arrows to utility modules and libraries, do not count,
+and neither does a call to itself. A focused function always stays. The
+scene counts what was left out, for the button.
+
 ## Layout
 
 The layout picks an order with few crossings and draws no more than that order
@@ -366,14 +385,20 @@ needs.
 1. Layers. Each box goes into a layer by its longest call path. Long edges get
    invisible waypoints.
 2. Order. Barycentre and median sweeps from two starting orders, followed by
-   neighbour swaps, keep the order with the fewest crossings.
+   neighbour swaps, keep the order with the fewest crossings. Then single
+   boxes move to the place in their layer that crosses least, which can be
+   several boxes away. The order after all moves, or else the one after the
+   first move alone, replaces the first drawing only if its own drawing has
+   fewer crossings, no longer edges, no more bends, and neither side more
+   than 24 pixels larger. Otherwise the layout stays as the sweeps made it.
 3. Placement. The Brandes-Köpf method lines each box up with the median of its
    neighbours, so call chains are straight.
 4. Routing. Edges bend only at right angles. Edge ends on a box follow the
    order of their far ends. Horizontal pieces between two layers run on tracks
    12 pixels apart, ordered so that no pair crosses when it can avoid it.
 
-A test over 3,000 random graphs checks that routing adds no crossing.
+A test over 3,000 random graphs checks that routing adds no crossing, and
+another that the moves of single boxes only ever improve a drawing.
 
 ## draw.io export
 

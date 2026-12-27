@@ -108,6 +108,26 @@ libraries its files include.
 
 ![The C++ sample with util as a utility module](docs/utility.png)
 
+### Functions nothing connects
+
+Some functions have no arrow in a module's view, because nothing in the
+project calls them and they call nothing in it. The `to_json` and
+`from_json` hooks of nlohmann/json are typical: only the library's templates
+call them, and its `NLOHMANN_DEFINE_TYPE_*` macros write one pair per type.
+Press Hide unconnected in the top bar, or tick it in the View menu, to leave
+them out of the module's view; the button counts what it hides. Tags do not
+count as arrows, nor does a call to itself. A function you focused on stays.
+Start with `--hide-unconnected` to have it on from the start, and in an
+export.
+
+To leave a function out for good, start with `--exclude-function NAME`. NAME
+is the short name or the qualified name, and `*` stands for any run of
+characters: `--exclude-function to_json --exclude-function from_json`, or
+`--exclude-function "app::detail::*"`. The function disappears from every
+view and from `--report`, with the lambdas written inside it, the calls to
+and from it and the function values it passes around. The log says how many
+functions each pattern left out, and warns when one matches none.
+
 ### Export
 
 Export, in the top bar, saves the view as `.drawio.svg` or `.drawio.png`. Both
@@ -125,6 +145,8 @@ open in draw.io as editable diagrams.
 | `--export FILE` | save the `--open` view as `.svg` or `.png` and exit |
 | `--compile-commands FILE` | use this compilation database |
 | `--exclude DIR` | skip a directory, repeatable |
+| `--exclude-function NAME` | leave out functions by name or qualified name, `*` as a wildcard, repeatable |
+| `--hide-unconnected` | start with functions without arrows hidden in module views |
 | `--editor CMD` | open source locations with CMD, such as `"code -g {file}:{line}"` |
 
 `ruscal --help` lists every option.

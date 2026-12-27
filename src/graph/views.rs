@@ -128,6 +128,7 @@ pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) ->
             (Direction::LeftRight, "function")
         }
     };
+    let unconnected_hidden = builder.unconnected_hidden;
     let (nodes, edges, placements, corner_from) = builder.finish(unit);
     let (sites, sites_hidden) = site_list(program, &index, &request);
     let scene = Scene {
@@ -142,6 +143,7 @@ pub fn build(program: &Program, request: &ViewRequest, options: &ViewOptions) ->
         nav: navigation(program, &index, &request),
         sites,
         sites_hidden,
+        unconnected_hidden,
         status,
         diagnostics: program.diagnostics.iter().map(diagnostic_line).collect(),
         imports: Words::of(program).imports,
@@ -414,6 +416,9 @@ struct Builder<'p> {
     /// Whether includes belong to boxes (the overview's modules) rather
     /// than to the module being viewed.
     includes_by_box: bool,
+    /// Functions of the viewed module left out because nothing connects
+    /// them.
+    unconnected_hidden: usize,
 }
 
 impl<'p> Builder<'p> {
@@ -431,6 +436,7 @@ impl<'p> Builder<'p> {
             used_utilities: BTreeMap::new(),
             used_libraries: BTreeMap::new(),
             includes_by_box: false,
+            unconnected_hidden: 0,
         }
     }
 
@@ -806,10 +812,17 @@ impl<'p> Builder<'p> {
             return;
         };
         let focus = focus.and_then(|k| program.function_by_key(k));
-        let visible: BTreeSet<FunctionId> = match focus {
+        let mut visible: BTreeSet<FunctionId> = match focus {
             Some(start) => reachable_inside(program, index, start, module),
             None => index.functions_in(module).collect(),
         };
+        self.utilities.remove(&module);
+        if self.options.hide_unconnected {
+            let linked = self.linked(module, &visible, focus);
+            let before = visible.len();
+            visible.retain(|f| linked.contains(f) || Some(*f) == focus);
+            self.unconnected_hidden = before - visible.len();
+        }
         for &function in &visible {
             self.member_node(function);
         }
@@ -828,7 +841,6 @@ impl<'p> Builder<'p> {
                 }
             }
         }
-        self.utilities.remove(&module);
         for (i, call) in program.calls.iter().enumerate() {
             let caller_module = index.module_of[call.caller];
             let callee_module = index.module_of[call.callee];
@@ -876,6 +888,61 @@ impl<'p> Builder<'p> {
                 }
             }
         }
+    }
+
+    /// The functions of `visible` that the module's view draws an arrow to
+    /// or from: the same arrows [`Builder::module`] draws, a call to itself
+    /// and tags left out.
+    fn linked(
+        &self,
+        module: ModuleId,
+        visible: &BTreeSet<FunctionId>,
+        focus: Option<FunctionId>,
+    ) -> HashSet<FunctionId> {
+        let program = self.program;
+        let index = self.index;
+        let mut linked = HashSet::new();
+        let link = |linked: &mut HashSet<FunctionId>, a: FunctionId, b: FunctionId| {
+            if a != b {
+                linked.insert(a);
+                linked.insert(b);
+            }
+        };
+        for &function in visible {
+            let f = &program.functions[function];
+            if let Some(enclosing) = f.enclosing
+                && visible.contains(&enclosing)
+            {
+                link(&mut linked, enclosing, function);
+            }
+            for &overrider in &f.overridden_by {
+                if visible.contains(&overrider) {
+                    link(&mut linked, function, overrider);
+                }
+            }
+        }
+        for call in &program.calls {
+            let caller_module = index.module_of[call.caller];
+            let callee_module = index.module_of[call.callee];
+            if caller_module == module && visible.contains(&call.caller) {
+                if self.utilities.contains(&callee_module) {
+                    continue;
+                }
+                if callee_module != module {
+                    linked.insert(call.caller);
+                } else if visible.contains(&call.callee) {
+                    link(&mut linked, call.caller, call.callee);
+                }
+            } else if caller_module != module
+                && callee_module == module
+                && visible.contains(&call.callee)
+                && focus.is_none_or(|f| f == call.callee)
+                && !self.utilities.contains(&caller_module)
+            {
+                linked.insert(call.callee);
+            }
+        }
+        linked
     }
 
     fn member_node(&mut self, function: FunctionId) -> usize {
