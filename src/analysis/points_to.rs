@@ -112,13 +112,15 @@ impl<'p> Solver<'p> {
             self.add_value(node, value);
         }
         while let Some((node, value)) = self.pending.pop_front() {
-            for next in self.successors[node].clone() {
+            // Adding a value adds no successor, so the list stays as it is.
+            for i in 0..self.successors[node].len() {
+                let next = self.successors[node][i];
                 self.add_value(next, value);
             }
-            if let Some(dispatches) = self.dispatches_by_trigger.get(&node).cloned() {
-                for dispatch in dispatches {
-                    self.dispatch(dispatch, value);
-                }
+            let count = self.dispatches_by_trigger.get(&node).map_or(0, Vec::len);
+            for i in 0..count {
+                let dispatch = self.dispatches_by_trigger[&node][i];
+                self.dispatch(dispatch, value);
             }
         }
         Solution {
@@ -145,9 +147,12 @@ impl<'p> Solver<'p> {
         }
         self.successors[from].push(to);
         self.edges.push((from, to));
-        for value in self.values[from].clone() {
+        // `to` is not `from`, so the values of `from` stay as they are.
+        let values = std::mem::take(&mut self.values[from]);
+        for &value in &values {
             self.add_value(to, value);
         }
+        self.values[from] = values;
     }
 
     fn dispatch(&mut self, index: usize, value: Value) {

@@ -4,9 +4,14 @@
 use super::*;
 
 pub(super) fn named<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    // Compared by id: reading each child's kind as text costs more.
+    static COMMENT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let comment = *COMMENT.get_or_init(|| {
+        tree_sitter::Language::from(tree_sitter_python::LANGUAGE).id_for_node_kind("comment", true)
+    });
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
-        .filter(|c| c.kind() != "comment")
+        .filter(|c| c.kind_id() != comment)
         .collect()
 }
 

@@ -31,7 +31,8 @@ pub struct Args {
     #[arg(long, value_name = "DIR")]
     pub exclude: Vec<String>,
 
-    /// How many C++ files to parse at once (default: one per core).
+    /// How many threads parse C++ files, resolve Rust names and types, and
+    /// parse Python files (default: one per core).
     #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
     pub jobs: usize,
 
