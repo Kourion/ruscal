@@ -5,6 +5,7 @@
 //! - `views`  decides what a view shows (nodes, edges, inspector details)
 //! - `layout` positions boxes and routes edges, knowing nothing else
 //! - `labels` finds free spots for the call-count labels on the routes
+//! - `cycles` finds circular dependencies between modules and files
 //!
 //! This file runs the loop: it keeps the latest program and the latest
 //! request (view and options), rebuilds the scene whenever either changes,
@@ -12,6 +13,7 @@
 //! also places what is not laid out as a graph: the tags inside boxes and
 //! the utility modules and libraries in the corner.
 
+mod cycles;
 mod labels;
 mod layout;
 mod views;
@@ -273,6 +275,7 @@ pub fn compose(program: &Program, request: &ViewRequest, options: &ViewOptions) 
     }
     scene.tag_row = tag_row;
     scene.size = place_corner(&mut scene, graph, output.size);
+    scene.cycles = cycles::find(program, options);
     scene
 }
 
@@ -403,7 +406,7 @@ mod tests {
         )
     }
 
-    fn sample_at(root: &Path) -> Program {
+    pub(super) fn sample_at(root: &Path) -> Program {
         let settings = crate::analysis::Settings {
             root: root.to_path_buf(),
             compile_commands: None,
@@ -412,6 +415,7 @@ mod tests {
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         crate::analysis::analyze_once(&settings).expect("the sample analyses")
     }
@@ -422,6 +426,7 @@ mod tests {
         let options = ViewOptions {
             utilities: ["log".to_string()].into(),
             libraries: LibraryTags::None,
+            ..ViewOptions::default()
         };
         let scene = compose(&program, &ViewRequest::Overview, &options);
         let log = scene
@@ -489,6 +494,7 @@ mod tests {
         let options = ViewOptions {
             utilities: ["util".to_string()].into(),
             libraries: LibraryTags::None,
+            ..ViewOptions::default()
         };
         let scene = compose(&program, &ViewRequest::Overview, &options);
         assert!(
@@ -635,6 +641,7 @@ mod tests {
             // The inner one folds into the outer one too.
             utilities: ["third_party".to_string(), "third_party/b".to_string()].into(),
             libraries: LibraryTags::None,
+            ..ViewOptions::default()
         };
         let scene = compose(&program, &ViewRequest::Overview, &options);
         let titles: BTreeSet<&str> = scene.nodes.iter().map(|n| n.title.as_str()).collect();
@@ -716,6 +723,7 @@ mod tests {
         let unknown = ViewOptions {
             utilities: ["third".to_string()].into(),
             libraries: LibraryTags::None,
+            ..ViewOptions::default()
         };
         assert_eq!(
             shape(&compose(&program, &ViewRequest::Overview, &unknown)),
@@ -729,6 +737,7 @@ mod tests {
         let options = ViewOptions {
             utilities: ["util".to_string()].into(),
             libraries: LibraryTags::None,
+            ..ViewOptions::default()
         };
         let all = program.indirect_sites.len();
         let in_util: Vec<_> = program
@@ -1081,6 +1090,7 @@ mod tests {
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         let program = crate::analysis::analyze_once(&settings).expect("analyses");
         let _ = std::fs::remove_dir_all(&base);
@@ -1240,5 +1250,189 @@ mod tests {
             "{:?}",
             view.nodes.iter().map(|n| &n.title).collect::<Vec<_>>()
         );
+    }
+
+    /// A project that uses a JSON library the nlohmann way: `to_json` and
+    /// `from_json` free functions, some written by hand and some by the
+    /// library's macro, that only the library's templates call.
+    fn json_hooks(name: &str, exclude_functions: &[&str]) -> Program {
+        let base = std::env::temp_dir().join(format!("ruscal-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, deps) = (base.join("project"), base.join("deps"));
+        write_files(
+            &deps,
+            &[(
+                "nlohmann/json.hpp",
+                "#pragma once\n\
+                 namespace nlohmann {\n\
+                 struct json {\n\
+                     template <typename T> void set(const char* key, const T& value);\n\
+                     template <typename T> void get_to(const char* key, T& value) const;\n\
+                 };\n\
+                 }\n\
+                 #define NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Type, field) \\\n\
+                     inline void to_json(nlohmann::json& j, const Type& t) { j.set(#field, t.field); } \\\n\
+                     inline void from_json(const nlohmann::json& j, Type& t) { j.get_to(#field, t.field); }\n",
+            )],
+        );
+        write_files(
+            &root,
+            &[
+                (
+                    "model/person.hpp",
+                    "#pragma once\n#include <nlohmann/json.hpp>\n\
+                     namespace app {\n\
+                     struct Person { int age; };\n\
+                     NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Person, age)\n\
+                     struct Address { int zip; };\n\
+                     inline void to_json(nlohmann::json& j, const Address& a) { j.set(\"zip\", a.zip); }\n\
+                     inline void from_json(const nlohmann::json& j, Address& a) { j.get_to(\"zip\", a.zip); }\n\
+                     int greet(const Person& p);\n\
+                     }\n",
+                ),
+                (
+                    "model/person.cpp",
+                    "#include \"person.hpp\"\n\
+                     namespace app {\n\
+                     static int years(const Person& p) { return p.age; }\n\
+                     static int countdown(int n) { return n > 0 ? countdown(n - 1) : 0; }\n\
+                     int greet(const Person& p) { return years(p); }\n\
+                     }\n",
+                ),
+                (
+                    "app/main.cpp",
+                    "#include \"../model/person.hpp\"\n\
+                     int main() { app::Person p{3}; return app::greet(p); }\n",
+                ),
+            ],
+        );
+        let settings = crate::analysis::Settings {
+            root: root.clone(),
+            compile_commands: None,
+            extra_args: vec!["-isystem".to_string(), deps.display().to_string()],
+            exclude: Vec::new(),
+            languages: Vec::new(),
+            jobs: 0,
+            shared_headers: true,
+            exclude_functions: exclude_functions.iter().map(|s| s.to_string()).collect(),
+        };
+        let program = crate::analysis::analyze_once(&settings).expect("analyses");
+        let _ = std::fs::remove_dir_all(&base);
+        program
+    }
+
+    /// The titles of a module's function boxes, sorted.
+    fn functions_shown(scene: &Scene) -> Vec<String> {
+        let mut titles: Vec<String> = scene
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.role, NodeRole::Interface | NodeRole::Internal))
+            .map(|n| n.title.clone())
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    #[test]
+    fn unconnected_functions_can_be_hidden_in_a_module_view() {
+        let program = json_hooks("unconnected", &[]);
+        let model = ViewRequest::Module {
+            path: "model".into(),
+            focus: None,
+        };
+        let all = compose(&program, &model, &ViewOptions::default());
+        let shown = functions_shown(&all);
+        for hook in ["to_json", "from_json"] {
+            assert_eq!(
+                shown.iter().filter(|t| t.ends_with(hook)).count(),
+                2,
+                "{hook} for Person (macro) and Address (by hand): {shown:?}"
+            );
+        }
+        assert_eq!(all.unconnected_hidden, 0);
+
+        let hiding = ViewOptions {
+            hide_unconnected: true,
+            ..ViewOptions::default()
+        };
+        let linked = compose(&program, &model, &hiding);
+        let shown = functions_shown(&linked);
+        assert!(
+            shown.iter().any(|t| t.ends_with("::greet"))
+                && shown.iter().any(|t| t.ends_with("::years")),
+            "greet is called from app and calls years: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|t| t.contains("_json")),
+            "the hooks have no arrow: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|t| t.ends_with("::countdown")),
+            "a call to itself connects nothing: {shown:?}"
+        );
+        assert_eq!(linked.unconnected_hidden, 5, "{shown:?}");
+        let ends: BTreeSet<usize> = linked.edges.iter().flat_map(|e| [e.from, e.to]).collect();
+        for (i, node) in linked.nodes.iter().enumerate() {
+            assert!(
+                node.in_corner() || ends.contains(&i),
+                "{} has no arrow",
+                node.title
+            );
+        }
+
+        // A focused function stays, though nothing connects it.
+        let hook = program
+            .functions
+            .iter()
+            .find(|f| f.name == "to_json")
+            .expect("a to_json hook");
+        let focused = compose(
+            &program,
+            &ViewRequest::Module {
+                path: "model".into(),
+                focus: Some(hook.key.clone()),
+            },
+            &hiding,
+        );
+        assert_eq!(functions_shown(&focused).len(), 1);
+
+        // Other views are left as they are.
+        let overview = compose(&program, &ViewRequest::Overview, &hiding);
+        assert_eq!(
+            shape(&overview),
+            shape(&compose(
+                &program,
+                &ViewRequest::Overview,
+                &ViewOptions::default()
+            ))
+        );
+    }
+
+    #[test]
+    fn excluded_functions_leave_every_view() {
+        let program = json_hooks("exclude", &["to_json", "app::from_*"]);
+        let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(!names.iter().any(|n| n.ends_with("_json")), "{names:?}");
+        assert!(
+            names.contains(&"greet") && names.contains(&"years"),
+            "{names:?}"
+        );
+        let model = compose(
+            &program,
+            &ViewRequest::Module {
+                path: "model".into(),
+                focus: None,
+            },
+            &ViewOptions::default(),
+        );
+        let shown = functions_shown(&model);
+        assert!(!shown.iter().any(|t| t.contains("_json")), "{shown:?}");
+        let overview = compose(&program, &ViewRequest::Overview, &ViewOptions::default());
+        let model_box = overview
+            .nodes
+            .iter()
+            .find(|n| n.key == "m:model")
+            .expect("the model module");
+        assert_eq!(model_box.subtitle, "1 public · 2 internal");
     }
 }

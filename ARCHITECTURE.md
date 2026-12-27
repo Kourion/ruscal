@@ -53,12 +53,14 @@ sequence.
   and is the only user of rust-analyzer. `python/` turns Python into facts,
   in steps its `mod.rs` lists, and is the only user of tree-sitter. `link`
   merges the facts and calls `points_to`, a solver over integers that knows
-  no language. `facts` is the vocabulary between them.
+  no language. `facts` is the vocabulary between them. `exclude` leaves
+  the functions `--exclude-function` names out of the linked program.
 - `graph/`: `views` decides what a view shows. `layout` places boxes and routes
   edges. `labels` places the call counts. `mod.rs` runs the loop and places the
   tags and the corner panels.
 - `export/`: `drawio` writes draw.io XML, `svg` draws the scene, and `png`
-  renders the SVG with resvg and embeds the diagram.
+  renders the SVG with resvg and embeds the diagram. `page` holds what
+  `drawio` and `svg` share.
 - `ui/`: `theme` converts the palette for egui, `shell` draws the panels and
   `canvas` draws the graph. Both return intents, which `mod.rs` applies.
 
@@ -375,6 +377,24 @@ include. A change to a CMake file analyses again, and when the library names
 change every translation unit is parsed again, because headers are named
 after them.
 
+## Leaving functions out
+
+`--exclude-function` works on the program, after linking and solving, so
+function values still flow through an excluded function while the solver
+runs. `analysis/exclude` then removes every function whose short or
+qualified name matches a pattern (`*` for any run of characters), and the
+lambdas written inside it. Their calls, library calls, indirect call sites
+and flows go with them. Their slots stay, so slot ids stay valid, but hold
+nothing. The rest is renumbered. Because the program itself changes,
+`--report`, every view and every export agree.
+
+Hide unconnected is a view option instead. `views` works out which of a
+module's functions the view would draw an arrow to or from, with the rules
+that draw the arrows, and leaves the others out before it makes any box.
+Tags, which stand for arrows to utility modules and libraries, do not count,
+and neither does a call to itself. A focused function always stays. The
+scene counts what was left out, for the button.
+
 ## Layout
 
 The layout picks an order with few crossings and draws no more than that order
@@ -383,14 +403,49 @@ needs.
 1. Layers. Each box goes into a layer by its longest call path. Long edges get
    invisible waypoints.
 2. Order. Barycentre and median sweeps from two starting orders, followed by
-   neighbour swaps, keep the order with the fewest crossings.
+   neighbour swaps, keep the order with the fewest crossings. Then single
+   boxes move to the place in their layer that crosses least, which can be
+   several boxes away. The order after all moves, or else the one after the
+   first move alone, replaces the first drawing only if its own drawing has
+   fewer crossings, no longer edges, no more bends, and neither side more
+   than 24 pixels larger. Otherwise the layout stays as the sweeps made it.
 3. Placement. The Brandes-Köpf method lines each box up with the median of its
    neighbours, so call chains are straight.
 4. Routing. Edges bend only at right angles. Edge ends on a box follow the
    order of their far ends. Horizontal pieces between two layers run on tracks
    12 pixels apart, ordered so that no pair crosses when it can avoid it.
 
-A test over 3,000 random graphs checks that routing adds no crossing.
+A test over 3,000 random graphs checks that routing adds no crossing, and
+another that the moves of single boxes only ever improve a drawing.
+
+## Circular dependencies
+
+`graph/cycles` finds loops of dependencies for every scene, between modules
+and between files. Besides calls, the analysis records where project files
+name other project files (`model::Dependency`):
+
+- C++: each `#include` of a project header, and each forward declaration of
+  a class, struct or union that another file defines. `extract` records the
+  USR of the declaration and of every definition; `link` finds the file that
+  defines it.
+- Python: each import of a project module, with where it runs: at module
+  level, inside a function or lambda (deferred), or in the body of
+  `if TYPE_CHECKING:` (never at run time).
+- Rust: calls only.
+
+A file depends on another when it has any of these, or calls a function the
+other defines; a module when one of its files does, with the modules below a
+utility module counted as part of it. Each strongly connected group of more
+than one member is a loop. A link is plain when it holds an include, an
+import at module level, or a direct call in a file that does not import the
+callee's module only inside a function or for type checkers. The plain links
+alone give the plain loops; a loop with no member on one is hidden, one with
+some members on one is partly hidden. Calls made at run time (virtual,
+through pointers and callables, generic) and calls found by name are links
+only in the half of the list computed with them, so the window can leave
+them out. A header and the source file of the same name in one module are
+not linked, since a pimpl header names a type its source defines and an
+inline template calls into its source.
 
 ## draw.io export
 

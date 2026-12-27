@@ -143,3 +143,7 @@ impl<'t> Analysis<'t> {
         }
     }
 }
+
+fn is_private(name: &str) -> bool {
+    name.starts_with('_') && !is_dunder(name)
+}

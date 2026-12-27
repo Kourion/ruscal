@@ -16,6 +16,8 @@
 //! - `link`      merges all facts into a program around the solver
 //! - `by_name`   finds calls by name in the source text, for code the
 //!   compilers could not resolve
+//! - `exclude`   leaves the functions named with `--exclude-function` out of
+//!   the linked program
 //!
 //! This file only sequences them. It keeps the facts of every translation
 //! unit (and of the Rust workspace), so after a file change only the affected
@@ -28,6 +30,7 @@
 
 mod by_name;
 mod cmake;
+mod exclude;
 mod extract;
 mod facts;
 mod link;
@@ -67,6 +70,9 @@ pub struct Settings {
     /// Whether to read the library headers once for all C++ files, with
     /// their function bodies skipped ([`shared`]).
     pub shared_headers: bool,
+    /// Functions to leave out of the program: short or qualified names, `*`
+    /// for any run of characters.
+    pub exclude_functions: Vec<String>,
 }
 
 /// Whether a changed file can affect the analysis.
@@ -254,6 +260,8 @@ struct Session {
     /// The library headers read once for many C++ units.
     shared: shared::Store,
     generation: u64,
+    /// How many functions each `--exclude-function` pattern last matched.
+    excluded: Vec<usize>,
 }
 
 impl Session {
@@ -267,6 +275,7 @@ impl Session {
             python: None,
             shared: shared::Store::new(),
             generation: 0,
+            excluded: Vec::new(),
         }
     }
 
@@ -277,14 +286,40 @@ impl Session {
     /// Re-analyses the project. With `changed == None` every unit is parsed;
     /// otherwise only units that are new, have new arguments, or saw one of
     /// the changed files. `extractor` parses C++; without one there is none.
+    /// The functions `--exclude-function` names are left out.
     fn refresh(
         &mut self,
         extractor: Option<&mut Extractor<'_>>,
         changed: Option<&BTreeSet<PathBuf>>,
     ) -> Result<Program, String> {
-        if self.languages == [Language::Python] {
-            return self.refresh_python(changed);
+        let mut program = if self.languages == [Language::Python] {
+            self.refresh_python(changed)?
+        } else {
+            self.refresh_linked(extractor, changed)?
+        };
+        let patterns = &self.settings.exclude_functions;
+        let matched = exclude::apply(&mut program, patterns);
+        // Said once, and again when a change to the sources changes it.
+        if matched == self.excluded {
+            return Ok(program);
         }
+        for (pattern, count) in patterns.iter().zip(&matched) {
+            if *count == 0 {
+                crate::warn!("--exclude-function {pattern:?} matches no function");
+            } else {
+                info!("left out {count} functions matching {pattern:?}");
+            }
+        }
+        self.excluded = matched;
+        Ok(program)
+    }
+
+    /// [`Session::refresh`] for C++ and Rust.
+    fn refresh_linked(
+        &mut self,
+        extractor: Option<&mut Extractor<'_>>,
+        changed: Option<&BTreeSet<PathBuf>>,
+    ) -> Result<Program, String> {
         let started = Instant::now();
         let s = &self.settings;
         let mut project = project::discover(
@@ -731,6 +766,7 @@ mod tests {
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let mut sites = BTreeMap::new();
@@ -820,6 +856,7 @@ int main() {
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -887,6 +924,7 @@ int run(int argc) {
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the sample analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -929,6 +967,7 @@ int run(int argc) {
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the project analyses");
         let _ = std::fs::remove_dir_all(&root);
@@ -1523,6 +1562,7 @@ int main() {
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         let program = analyze_once(&settings).expect("the C++ sample analyses");
         let sites: BTreeMap<&str, BTreeSet<&str>> = program
@@ -1653,6 +1693,7 @@ int main() {
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         analyze_once(&settings).expect("the Python sample analyses")
     }
@@ -1990,6 +2031,7 @@ def after():
             languages: Vec::new(),
             jobs: 0,
             shared_headers: true,
+            exclude_functions: Vec::new(),
         };
         assert_eq!(detect(&settings), vec![Language::Rust, Language::Python]);
         assert_eq!(
