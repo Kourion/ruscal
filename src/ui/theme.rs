@@ -24,6 +24,7 @@ pub const TEXT: Color32 = color(palette::TEXT);
 pub const TEXT_DIM: Color32 = color(palette::TEXT_DIM);
 pub const TEXT_FAINT: Color32 = color(palette::TEXT_FAINT);
 pub const ERROR: Color32 = color(palette::ERROR);
+pub const CYCLE: Color32 = color(palette::CYCLE);
 
 /// How a node is drawn.
 #[derive(Debug, Clone, Copy)]

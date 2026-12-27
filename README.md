@@ -75,6 +75,27 @@ source text instead, so the calls to it show up the same way.
 |---|---|
 | ![Focus on RuleEngine::evaluate](docs/focus.png) | ![What reaches the call sensor_()](docs/call-site.png) |
 
+### Circular dependencies
+
+Cycles, in the top bar, opens a window that lists the modules or files that
+depend on each other in a loop; the button counts them. Click a loop to
+highlight its boxes and arrows in the graph, and to see each link with the
+first place of each kind of link, which opens in the editor.
+
+A link is an include, a forward declaration, an import or a call. A loop is
+plain when includes, imports at module level and direct calls close it. It is
+hidden when it closes only through a trick that lets the language accept it:
+
+- a forward declaration (`class Bus;`) in place of an include,
+- a Python import inside a function or under `if TYPE_CHECKING:`,
+- a call made at run time: virtual, through a function pointer or callable,
+  or generic, and calls found by name. Untick Calls at run time to leave
+  these out.
+
+Hidden links are dashed in the graph. Rust compiles a crate's modules
+together, so a loop of Rust modules needs no trick; the window says so. In
+the Files list, a header and the source file of the same name count as one.
+
 ### Tags instead of arrows
 
 A module that everything calls, such as logging, fills the picture with

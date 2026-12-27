@@ -90,6 +90,14 @@ pub struct TuFacts {
     /// `#include` directives in project files that name a library's header
     /// (one per file and library).
     pub library_includes: Vec<LibraryIncludeFact>,
+    /// Where project files name other project files: `#include`s of project
+    /// headers, forward declarations of project types, Python imports of
+    /// project modules. Used to find circular dependencies.
+    pub uses: Vec<UseFact>,
+    /// Where project types (C++ classes, structs and unions) are defined:
+    /// their USR and the definition's position. Forward declarations of
+    /// them name their USR.
+    pub type_definitions: Vec<(String, Loc)>,
     /// Project files this TU reached through `#include`, including those
     /// without declarations of their own. A change in any of them requires
     /// re-extracting this TU too.
@@ -239,6 +247,42 @@ pub struct LibraryIncludeFact {
     /// Whether the compiler found the header. Calls into a library whose
     /// headers it did not find stay unknown.
     pub found: bool,
+}
+
+/// How a project file names another project file, other than by calling
+/// into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UseKind {
+    /// `#include "other.hpp"`.
+    Include,
+    /// `class Other;`: the type is named without including its header.
+    ForwardDeclaration,
+    /// A Python import at module level.
+    Import,
+    /// A Python import inside a function body: it runs when the function
+    /// is called, after both modules have loaded.
+    DeferredImport,
+    /// A Python import under `if TYPE_CHECKING:`: only type checkers run
+    /// it.
+    TypeCheckingImport,
+}
+
+/// What a [`UseFact`] names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UseTarget {
+    /// A project file, relative to the root.
+    File(String),
+    /// A project type by its USR; the link step finds the file that
+    /// defines it.
+    Type(String),
+}
+
+/// A project file names another one at `site`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UseFact {
+    pub site: Loc,
+    pub target: UseTarget,
+    pub kind: UseKind,
 }
 
 #[derive(Debug, Clone)]

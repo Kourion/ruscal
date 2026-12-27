@@ -5,6 +5,7 @@
 //! - `views`  decides what a view shows (nodes, edges, inspector details)
 //! - `layout` positions boxes and routes edges, knowing nothing else
 //! - `labels` finds free spots for the call-count labels on the routes
+//! - `cycles` finds circular dependencies between modules and files
 //!
 //! This file runs the loop: it keeps the latest program and the latest
 //! request (view and options), rebuilds the scene whenever either changes,
@@ -12,6 +13,7 @@
 //! also places what is not laid out as a graph: the tags inside boxes and
 //! the utility modules and libraries in the corner.
 
+mod cycles;
 mod labels;
 mod layout;
 mod views;
@@ -273,6 +275,7 @@ pub fn compose(program: &Program, request: &ViewRequest, options: &ViewOptions) 
     }
     scene.tag_row = tag_row;
     scene.size = place_corner(&mut scene, graph, output.size);
+    scene.cycles = cycles::find(program, options);
     scene
 }
 
@@ -403,7 +406,7 @@ mod tests {
         )
     }
 
-    fn sample_at(root: &Path) -> Program {
+    pub(super) fn sample_at(root: &Path) -> Program {
         let settings = crate::analysis::Settings {
             root: root.to_path_buf(),
             compile_commands: None,

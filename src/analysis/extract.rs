@@ -30,7 +30,8 @@ use clang::{Accessibility, Clang, Entity, EntityKind as K, Index, Linkage, Type,
 use super::by_name;
 use super::facts::{
     Access, CallFact, Callee, FlowFact, FnFact, FnKind, IndirectKind, LibraryCallFact,
-    LibraryIncludeFact, Loc, SlotFact, SlotKindFact, Span, TuFacts, TuSpec, Val, is_header,
+    LibraryIncludeFact, Loc, SlotFact, SlotKindFact, Span, TuFacts, TuSpec, UseFact, UseKind,
+    UseTarget, Val, is_header,
 };
 
 /// Namespaces whose functions never count as a public interface.
@@ -544,6 +545,7 @@ impl<'f> Walker<'f> {
             | K::UnionDecl
             | K::ClassTemplate
             | K::ClassTemplatePartialSpecialization => {
+                self.type_declaration(e, ctx);
                 for child in e.get_children() {
                     if self.in_project(&child) {
                         self.walk(child, ctx);
@@ -626,6 +628,27 @@ impl<'f> Walker<'f> {
     }
 
     // ----- declarations ----------------------------------------------------
+
+    /// Records where a class, struct or union is defined, and where a file
+    /// declares one without defining it (`class Bus;`), for the search of
+    /// circular dependencies.
+    fn type_declaration(&mut self, e: Entity<'_>, ctx: &Ctx) {
+        if ctx.function.is_some() {
+            return;
+        }
+        let (Some(usr), Some(loc)) = (e.get_usr(), self.loc_of(&e)) else {
+            return;
+        };
+        if e.is_definition() {
+            self.facts.type_definitions.push((usr.0, loc));
+        } else if e.get_kind() != K::ClassTemplatePartialSpecialization {
+            self.facts.uses.push(UseFact {
+                site: loc,
+                target: UseTarget::Type(usr.0),
+                kind: UseKind::ForwardDeclaration,
+            });
+        }
+    }
 
     fn function(&mut self, e: Entity<'_>, ctx: &Ctx) {
         let Some(key) = function_key(e) else { return };
@@ -1445,11 +1468,22 @@ impl<'f> Walker<'f> {
                 let at = at.get_file_location();
                 let header = directive.get_name().unwrap_or_default();
                 let (library, found) = match directive.get_file() {
-                    Some(included) if self.relative(&included.get_path()).is_some() => {
-                        stack.push(included);
-                        continue;
-                    }
-                    Some(included) => (self.library_of(included.get_path()), true),
+                    Some(included) => match self.relative(&included.get_path()) {
+                        Some(target) => {
+                            self.facts.uses.push(UseFact {
+                                site: Loc {
+                                    file: from.clone(),
+                                    line: at.line,
+                                    column: at.column,
+                                },
+                                target: UseTarget::File(target),
+                                kind: UseKind::Include,
+                            });
+                            stack.push(included);
+                            continue;
+                        }
+                        None => (self.library_of(included.get_path()), true),
+                    },
                     None => match missing_library(&header, &self.known_libraries) {
                         Some(library) => (library, false),
                         None => continue,
